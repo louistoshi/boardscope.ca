@@ -17,14 +17,20 @@
  *              Linux; the .deb ships the udev uaccess rule), falling back
  *              to Web Serial where the OS has a serial driver bound.
  *              Session: '*IDN?' → ':SCPI:DISP?' (activates DMM SCPI) → poll
- *              ':READ?' (some firmware only answers ':DMM:MEAS?' — probed
- *              automatically). Responses are ASCII lines: 'V=28.00mV',
- *              'F=60.96kHz', 'R=4.7kΩ', 'OL', or bare scientific notation
- *              ('5.02E-5', base units, keeps last mode).
- *              Knob turns are tracked via ':DMM:CONFigure?' (~1 s cadence)
- *              with a tolerant reply parser (long SCPI forms, terse echoes
- *              like 'DCV'/'V AC', range-style '20V'/'20MΩ') plus an AC/DC
- *              flavor probe when the echo carries no qualifier.
+ *              ':DMM:MEAS?' (instant, but a bare base-unit number with no
+ *              function: '5.02E-5') or ':READ?' (blocks until the meter's
+ *              next conversion, but labeled — OWON's Multimeter SCPI document
+ *              defines it as '<function> <value><unit>': 'DCV 0.300000V';
+ *              'V=28.00mV' / 'Va=230Vac' / 'F=60.96kHz' styles parse too).
+ *              Responses are ASCII lines; 'OL' is overload.
+ *              The display's mode/unit is tracked on two lanes (see
+ *              _pollREAD): while ':DMM:CONFigure?' names the active function
+ *              (long SCPI forms, terse 'DCV'/'V AC' echoes, range-style
+ *              '20V'/'20MΩ' — ~1 s cadence) readings come from the fast
+ *              bare-number poll; the moment it can't (silent, unmapped, or a
+ *              V/A echo with no AC/DC qualifier), polling switches to the
+ *              labeled ':READ?' replies, which carry the function — AC/DC
+ *              included — on every reading.
  *              The meter must be in Multimeter mode on its front panel.
  *              Firmware drops the USB link when idle, so the driver keeps
  *              a 500 ms poll running and auto-reconnects (matching VID:PID)
@@ -87,7 +93,6 @@ class Multimeter {
     this._transport = 'serial';
     this._usbDev = null;              // navigator.usb device when _transport === 'usb'
     this._scpiReadCmd = null;         // ':DMM:MEAS?' or ':READ?' — firmware-dependent
-    this._scpiConfTicks = 0;          // mode-sync cadence on the ':DMM:MEAS?' dialect
     this._reconnecting = false;       // guards the HDS reconnect loop
     this._pollIntervalMs = 500;       // SCPI poll cadence — RATE presets in the meter window
     this._lastGoodPollAt = 0;         // timestamp of last successful poll reading
@@ -101,26 +106,64 @@ class Multimeter {
     this._handshakeNextMs = 1200;     // subsequent handshake queries
     this._confSyncMs = 3000;          // :DMM:CONFigure? sync cadence while unproven (test-tunable)
     this._confProvenMs = 1000;        // cadence once the firmware answers — knob sync ~1 s
+    this._confJumpGapMs = 150;        // min gap between the CONFigure checks a jumped (key-press-like) reading triggers
     this._confQueryTimeoutMs = 600;   // :DMM:CONFigure? query timeout
+    this._confRetryMs = 10000;        // CONFigure re-check while on labeled :READ? readings (test-tunable)
+    this._probeTimeoutMs = 2000;      // :READ? query timeout — it blocks until the meter's next conversion (~1 s)
+    this._trialTimeoutMs = 800;       // …while only TRIING ':READ?' — a slower answer still counts as proof (see _handleSCPILine)
+    this._probeGapMs = 1500;          // min gap between :READ? trials — readings run in between
+    this._probePauseMs = 15000;       // pause after 3 silent :READ? trials — doubles, capped
+    this._probePauseMaxMs = 60000;
+    this._probeDullPauseMs = 500;     // …after 3 trials that name no function (OL / bare number)
+    this._probeDullPauseMaxMs = 3000;
     this._reconnectHandshakeFirstMs = 2000;  // reconnect probe budgets (device just re-enumerated)
     this._reconnectHandshakeNextMs = 800;
     this._debugLog = [];              // connection diagnostics ring buffer (LOG button copies it)
     this._dbgHadReading = false;      // "first reading" diagnostic logged this session
-    this._confTries = 0;              // :DMM:CONFigure? attempts without a usable mode
-    this._confModeSeen = false;       // CONFigure answered at least once — knob sync works
-    this._readProbeTicks = 0;         // labeled-:READ? mode probe cadence (bare-number dialects)
-    this._readProbeDisabled = false;  // firmware never answers :READ? — stop probing
-    this._slowProbeFails = 0;         // consecutive silent mode probes
+    this._confModeSeen = false;       // CONFigure named a function at least once — sync cadence ~1 s
+    this._confReplies = 0;            // CONFigure answers observed (latency samples for _confTimeout)
+    this._confLatencyMs = 0;
+    this._confOutstanding = false;    // a CONFigure query timed out — its answer is still owed (…At: since when)
+    this._confSentAt = 0;
+    this._confWasLate = false;        // last CONFigure answer only arrived after its timeout → slow cadence
+    // Mode tracking state for the bare-number ':DMM:MEAS?' dialect (_pollREAD)
+    this._confMode = null;            // function named by the last CONFigure reply (null: silent / unmapped)
+    this._confQualified = false;      // …and for V/A it spelled out AC or DC
+    this._confAnswers = false;        // firmware answered CONFigure with any text at least once
+    this._confSyncedAt = 0;           // last CONFigure attempt, whatever it returned — the sync cadence counts from here
+    this._confResolvedAt = 0;         // last CONFigure reply that named the function
+    this._lastBareValue = null;       // value of the last function-less reading (key-press sniff, _valueJump)
+    this._jumpSyncAt = 0;             // …when the sniff last asked CONFigure
+    this._firstNamed = false;         // the session's first reading went through its function check
+    this._heldJump = null;            // a jumped reading held back until the meter names the function (…: its line)
+    this._heldJumpAt = 0;
+    this._confUnresolved = 0;         // consecutive CONFigure attempts naming no function
+    this._syncWanted = false;         // on-demand sync (requestModeSync)
+    this._chainLane = false;          // ask the labeled ':READ?' right after this tick (key-press sniff, CONFigure silent)
+    this._syncReqAt = 0;              // …rate limit for those
+    this._labeledOk = false;          // ':READ?' answers with a labeled reading — usable as the reading source
+    this._fastKind = 'bare';          // what the fast dialect's own replies carry: 'bare' | 'unit' | 'named' (function)
+    this._lastPollCmd = null;         // last reading query sent (diagnostics)
+    this._readProbeDisabled = false;  // :READ? trials paused (backoff) — clears by itself, never for the session
+    this._probeAt = 0;                // last :READ? query on the adaptive lanes
+    this._probePauseUntil = 0;
+    this._probeSilentStreak = 0;      // consecutive silent :READ? queries
+    this._probeDullStreak = 0;        // consecutive :READ? trials naming no function (OL / bare number)
+    this._slowOutstanding = false;    // a ':READ?' query timed out and its answer is still owed (…At: since when)
+    this._slowOutstandingAt = 0;
+    this._confOutstandingAt = 0;
+    this._modeConfirmedAt = 0;        // when the meter last confirmed the active function (reading.modeAt)
+    this._lastPolledMode = null;      // mode of the last labeled-lane reading …
+    this._labeledAt = 0;              // …and when it arrived (evidence goes stale off that lane)
+    this._polledOnce = false;         // the session's first poll is always a plain reading
     // AC/DC flavor per split family ('volt'/'curr'), learned from explicit
-    // qualifiers ('VOLTage AC') or labeled :READ? probes. Qualifier-less
+    // qualifiers ('VOLTage AC') or labeled :READ? replies. Qualifier-less
     // CONFigure echoes keep it — defaulting DC on every sync would flick an
     // AC selection straight back to DCV (tester report, HDS242).
     this._scpiFlavor = { volt: null, curr: null };
-    this._acProbeWanted = false;      // resolve flavor with a labeled :READ? probe
-    this._acProbeSent = false;        // probe in flight — its reply settles the flavor
-    this._modeProbeWanted = false;    // unmapped CONFigure echo — find the mode from a labeled probe
-    this._probeOls = 0;               // consecutive OL labeled-probe replies (uninformative)
-    this._probeRearmLeft = 3;         // :READ? re-arm budget after a 3-strike disable
+    // What the last CONFigure reply lacked — a mirror of _confMode/_confQualified
+    this._acProbeWanted = false;      // V/A echo with no AC/DC qualifier
+    this._modeProbeWanted = false;    // echo named no function at all
 
     // Event bus
     this._listeners = {};
@@ -874,46 +917,176 @@ class Multimeter {
     this._scpiHintShown = false;
     this._scpiReadCmd = null;
     this._scpiGarbage = 0;
-    this._scpiConfTicks = 0;
-    this._confTries = 0;
     this._confModeSeen = false;
-    this._readProbeTicks = 0;
+    this._confReplies = 0;
+    this._confLatencyMs = 0;
+    this._confOutstanding = false;
+    this._confOutstandingAt = 0;
+    this._confWasLate = false;
+    this._confMode = null;
+    this._confQualified = false;
+    this._confAnswers = false;
+    this._confSyncedAt = 0;
+    this._confResolvedAt = 0;
+    this._lastBareValue = null;
+    this._jumpSyncAt = 0;
+    this._firstNamed = false;
+    this._heldJump = null;
+    this._heldJumpAt = 0;
+    this._confUnresolved = 0;
+    this._syncWanted = false;
+    this._chainLane = false;
+    this._labeledOk = false;
+    this._fastKind = 'bare';
     this._readProbeDisabled = false;
-    this._slowProbeFails = 0;
+    this._confUnresolved = 0;
+    this._lastPollCmd = null;
+    this._probeAt = 0;
+    this._probePauseUntil = 0;
+    this._probeSilentStreak = 0;
+    this._probeDullStreak = 0;
+    this._slowOutstanding = false;
+    this._slowOutstandingAt = 0;
+    this._confOutstanding = false;
+    this._confOutstandingAt = 0;
+    this._modeConfirmedAt = 0;
+    this._lastPolledMode = null;
+    this._labeledAt = 0;
+    this._lastSCPIMode = null;        // every session starts with the function unconfirmed
+    this._polledOnce = false;
     this._scpiFlavor = { volt: null, curr: null };
     this._acProbeWanted = false;
-    this._acProbeSent = false;
     this._modeProbeWanted = false;
-    this._probeOls = 0;
-    this._probeRearmLeft = 3;
     this._lastGoodPollAt = 0;
   }
 
-  // Give the labeled :READ? probe another chance when CONFigure alone can't
-  // answer what we need — an unmapped echo (no function name) or a
-  // qualifier-less V/A echo while probing is off (no AC/DC flavor). Bounded:
-  // a truly :READ?-dead firmware must not get its poll slots eaten forever.
-  _rearmProbe(reason) {
-    if (!this._readProbeDisabled || this._probeRearmLeft <= 0) return false;
-    this._probeRearmLeft--;
-    this._readProbeDisabled = false;
-    this._dbg(reason + ' — re-arming :READ? probe (' + this._probeRearmLeft + ' re-arms left)');
-    return true;
+  /* ── Mode tracking on the bare-number dialect ─────────────────────
+     ':DMM:MEAS?' answers a bare base-unit number — no function — so the
+     display's mode/unit has to come from somewhere else. Two sources:
+       ':DMM:CONFigure?'  names the function ('RESistance', 'VOLTage AC' …)
+                          — but not on every firmware, and not in every state
+       ':READ?'           the reading itself, labeled. OWON's Multimeter SCPI
+                          document defines it as '<function> <value><unit>'
+                          ('DCV 0.300000V'); it blocks until the meter's next
+                          conversion, so it is slower than ':DMM:MEAS?'.
+     While CONFigure fully names the function, readings come from the fast
+     bare-number poll ("fast lane"). The moment it can't — silent, unmapped,
+     or a V/A echo with no AC/DC qualifier — polling switches to the labeled
+     ':READ?' replies ("labeled lane"), which carry the function, AC/DC
+     included, on every reading; CONFigure is asked again once the function
+     changes (or every _confRetryMs) to see whether the fast lane is viable
+     again. Nothing here is disabled for the session: a ':READ?' that stays
+     silent or uninformative is throttled with a growing backoff and retried.
+     Every reading carries modeAt = when the meter last confirmed the
+     function, so the display can tell a confirmed label from a tag that is
+     merely inherited (requestModeSync asks for a fresh confirmation). */
+
+  // Does CONFigure alone name the function, AC/DC included?
+  _confResolves() {
+    return !!(this._confMode && this._confQualified);
   }
 
-  // Map a ':DMM:CONFigure?' reply to a mode. Firmware spellings vary more
-  // than the SCPI long forms suggest: besides 'VOLTage DC' / 'RESistance' /
-  // 'CAPacitance' / 'DIODe' / 'CONTinuity', terse echoes ('DCV', 'V DC',
-  // 'VAC') and range-style replies ('20V', '20MOhm', '20nF') show up — a
-  // literal-'volt' match only recognized the long form, which is why the
-  // knob out of Ω/diode/cap never left the old mode on the tester's unit
-  // while every other transition worked (v6.0.24 tester report). Unknown
-  // replies are never guessed, but they DO queue a labeled :READ? probe so
-  // the reading's function label rescues the mode (v6.0.25 tester report —
-  // an unmapped echo stranded the display on the last mapped mode).
-  // Returns the mode (or null) so the caller can tell whether the firmware
-  // actually answers this query.
-  _syncModeFromConfig(text) {
+  // Should this tick run another ':READ?' TRIAL? (The labeled lane itself
+  // runs every tick.) A silent trial stalls the poll for its whole timeout,
+  // so trials keep a gap and back off after three in a row; a trial that at
+  // least answered (OL / bare) can repeat on the next tick.
+  _probeDue() {
+    const now = Date.now();
+    if (this._readProbeDisabled) {
+      if (now < this._probePauseUntil) return false;
+      this._readProbeDisabled = false; // backoff elapsed — give ':READ?' another chance
+      this._dbg(':READ? probe re-armed (backoff elapsed)');
+      return true;
+    }
+    return now - this._probeAt >= this._probeGapMs;
+  }
+
+  // Bookkeeping for a ':READ?' query — a trial (is the labeled dialect
+  // usable?) or a labeled-lane reading. An informative reply proves the
+  // dialect; silent or uninformative ones throttle it with backoff, never
+  // for the session.
+  _noteLabeled(line, reading, trial) {
+    if (this._scpiReadCmd) return; // dialect locked — not lane state
+    // Names a function — an overload included ('ACV OL': the AC key with open
+    // leads) — the word in front of the value is all the lane is after
+    if (reading && reading.labeled) {
+      if (!this._labeledOk) {
+        this._dbg('mode probe :READ? → ' + reading.mode + ' — labeled replies carry the function');
+      }
+      this._labeledOk = true;
+      this._probeSilentStreak = 0;
+      this._probeDullStreak = 0;
+      this._readProbeDisabled = false;
+      // Learn the AC/DC flavor from an explicit label ('Va=', 'ACV …') — a
+      // later qualifier-less CONFigure echo keeps it instead of assuming DC.
+      if (reading.mode === 'ACV' || reading.mode === 'DCV' || reading.mode === 'ACA' || reading.mode === 'DCA') {
+        const fam = (reading.mode === 'ACV' || reading.mode === 'DCV') ? 'volt' : 'curr';
+        const want = reading.mode.startsWith('AC') ? 'ac' : 'dc';
+        if (this._scpiFlavor[fam] !== want) {
+          this._dbg('flavor ' + fam + ': ' + (this._scpiFlavor[fam] || 'unknown') + ' → ' + want);
+        }
+        this._scpiFlavor[fam] = want;
+      }
+      return;
+    }
+    if (line === null) {
+      this._probeSilentStreak++;
+      this._probeDullStreak = 0;
+    } else {
+      // Unreadable, a bare number, or a bare 'OL' (no function word)
+      const dullReply = !reading || !reading.labeled;
+      if (!reading) {
+        // An answer nobody can read: keep it verbatim, the LOG button ships it
+        this._dbg('unparsed :READ? reply ' + JSON.stringify(String(line).slice(0, 48)));
+      }
+      // A bare OL in the labeled lane is business as usual — nothing to learn.
+      // (A trial learns nothing from it either; and replies that stopped
+      // naming a function are no reason to stay on the slow lane.)
+      if (!trial && !dullReply) return;
+      this._probeDullStreak++;
+      this._probeSilentStreak = 0;
+      if (this._probeDullStreak < 3) this._probeAt = 0; // it answered — no gap needed before the next trial
+    }
+    const silent = this._probeSilentStreak >= 3;
+    const dull = this._probeDullStreak >= 3;
+    if (!silent && !dull) return;
+    const streak = silent ? this._probeSilentStreak : this._probeDullStreak;
+    const base = silent ? this._probePauseMs : this._probeDullPauseMs;
+    const cap = silent ? this._probePauseMaxMs : this._probeDullPauseMaxMs;
+    const pause = Math.min(cap, base * Math.pow(2, streak - 3));
+    this._readProbeDisabled = true;
+    this._probePauseUntil = Date.now() + pause;
+    this._labeledOk = false;
+    this._dbg(silent
+      ? 'mode probe :READ? silent 3× — disabled (mode via :DMM:CONFigure? only; retry in ' +
+        Math.round(pause / 1000) + ' s)'
+      : 'mode probe :READ? names no function (OL/bare) — throttled, retry in ' +
+        Math.round(pause / 1000) + ' s');
+  }
+
+  // Ask the meter to re-confirm the active function right away — the display
+  // calls this before it raises a SHORT/OPEN/rail hint on a reading whose
+  // mode tag may be stale. The next poll asks CONFigure (a labeled reply
+  // needs no asking: it names the function itself).
+  requestModeSync() {
+    if (this._detectedProtocol !== 'owon-hds' || !this._running || !this._linkUp()) return;
+    const now = Date.now();
+    if (now - this._syncReqAt < 1500) return; // a silent CONFigure must not stall the poll loop
+    // CONFigure just failed to name the function: asking again now would only
+    // stall the poll — the regular sync cadence and the labeled lane are on it.
+    if (this._confMode === null && now - this._confSyncedAt < 5000) return;
+    this._syncReqAt = now;
+    this._syncWanted = true;
+    if (!this._scpiBusy) this._pollREAD();
+  }
+
+  // Pure vocabulary: function text → { mode, qualified }. Shared by the
+  // CONFigure echo mapper and the function word of a labeled ':READ?' reply.
+  // Firmware spellings vary more than the SCPI long forms suggest: besides
+  // 'VOLTage DC' / 'RESistance' / 'CAPacitance' / 'DIODe' / 'CONTinuity',
+  // terse echoes ('DCV', 'V DC', 'VAC') and range-style replies ('20V',
+  // '20MOhm', '20nF') show up. qualified: a V/A reply spelled out AC or DC.
+  _mapFunctionText(text) {
     const t = String(text).toLowerCase();
     // Function family first, most specific word wins. 'capacitance'
     // contains the substring 'ac', so the CAP branch must run before any
@@ -931,56 +1104,166 @@ class Multimeter {
     else if (/curr|aca|dca|[0-9][km]?a\b|\ba\b/.test(t)) family = 'CURR';
     // bare 'ac'/'dc' echoes are the voltage position on this dial family
     else if (/volt|acv|dcv|vac|vdc|\bac\b|\bdc\b|[0-9][km]?v\b|\bv\b/.test(t)) family = 'VOLT';
-    if (!family) {
-      // A real reply that names no function we know: the mapper can't track
-      // the knob on this firmware state, and ignoring it left the display
-      // stuck on the last mapped mode (v6.0.25 tester report — SELECT
-      // AC/DC stayed on cap/res). Queue one labeled :READ? probe; the
-      // reading's function label settles the mode. Skipped while probes
-      // are disabled (re-armed below, bounded) or stuck replying OL.
-      this._rearmProbe('unmapped CONFigure reply ' + JSON.stringify(String(text).slice(0, 40)));
-      this._modeProbeWanted = !this._readProbeDisabled && this._probeOls < 3;
+    if (!family) return null;
+    if (family !== 'VOLT' && family !== 'CURR') return { mode: family, qualified: true };
+    const ac = /\bac\b|acv|vac|aca|aac|\bva\b|\bia\b/.test(t);
+    const dc = /\bdc\b|dcv|vdc|dca|direct/.test(t);
+    return { mode: family === 'VOLT' ? (ac ? 'ACV' : 'DCV') : (ac ? 'ACA' : 'DCA'), qualified: ac || dc };
+  }
+
+  // Map a ':DMM:CONFigure?' reply to a mode and adopt it as the last known
+  // one. Returns the mode (or null when the reply named no function).
+  _syncModeFromConfig(text) {
+    const map = this._mapFunctionText(text);
+    this._modeProbeWanted = !map;
+    if (!map) {
+      this._acProbeWanted = false;
       return null;
     }
-    let mode;
-    this._acProbeWanted = false; // stays cleared unless the split-family branch re-queues it
-    this._modeProbeWanted = false; // the echo just mapped — no rescue probe needed
+    this._acProbeWanted = !map.qualified;
+    let mode = map.mode;
 
     // Leaving a split family clears its learned flavor — re-selecting V
-    // must not inherit the AC the probe confirmed before the knob went to Ω.
-    if (family === 'VOLT') this._scpiFlavor.curr = null;
-    else if (family === 'CURR') this._scpiFlavor.volt = null;
+    // must not inherit the AC a probe confirmed before the knob went to Ω.
+    const fam = (mode === 'ACV' || mode === 'DCV') ? 'volt' : (mode === 'ACA' || mode === 'DCA') ? 'curr' : null;
+    if (fam === 'volt') this._scpiFlavor.curr = null;
+    else if (fam === 'curr') this._scpiFlavor.volt = null;
     else { this._scpiFlavor.volt = null; this._scpiFlavor.curr = null; }
 
-    if (family === 'VOLT' || family === 'CURR') {
-      const key = family === 'VOLT' ? 'volt' : 'curr';
-      const ac = /\bac\b|acv|vac|aca|aac|\bva\b|\bia\b/.test(t);
-      const dc = /\bdc\b|dcv|vdc|dca|direct/.test(t);
-      if (ac) this._scpiFlavor[key] = 'ac';
-      else if (dc) this._scpiFlavor[key] = 'dc';
-      else {
-        // No qualifier in the echo ('VOLTage' bare, range-style '20V'):
-        // DC is the safe default, and a labeled :READ? probe settles the
-        // real flavor on the next poll — SELECT-to-AC carries no qualifier
-        // on some firmware, and without the probe AC would never show up.
-        // A run of OL probe replies is uninformative — stop re-queueing.
-        // If probing was disabled by timeouts, the flavor is unresolvable
-        // from CONFigure alone — spend one bounded re-arm on it.
-        this._rearmProbe('qualifier-less ' + key + ' echo ' + JSON.stringify(String(text).slice(0, 40)));
-        this._acProbeWanted = !this._readProbeDisabled && this._probeOls < 3;
+    // No qualifier in the echo ('VOLTage' bare, range-style '20V'): DC is the
+    // safe default unless a labeled reply already settled the flavor for this
+    // state — defaulting DC on every sync would flick an AC selection
+    // straight back to DCV.
+    if (!map.qualified && fam) {
+      const flavor = this._scpiFlavor[fam];
+      if (flavor === 'ac' || flavor === 'dc') {
+        mode = fam === 'volt' ? (flavor === 'ac' ? 'ACV' : 'DCV') : (flavor === 'ac' ? 'ACA' : 'DCA');
       }
-      const flavor = this._scpiFlavor[key] || 'dc';
-      mode = family === 'VOLT' ? (flavor === 'ac' ? 'ACV' : 'DCV')
-        : (flavor === 'ac' ? 'ACA' : 'DCA');
-    } else {
-      mode = family;
     }
     if (this._lastSCPIMode !== mode) {
       this._dbg('mode sync: ' + JSON.stringify(String(text)) + ' → ' + mode +
-        (this._acProbeWanted ? ' (flavor probe queued)' : ''));
+        (this._acProbeWanted ? ' (no AC/DC qualifier — labeled replies decide)' : ''));
     }
     this._lastSCPIMode = mode;
     return mode;
+  }
+
+  // CONFigure named no function for this state: the last named mode is no
+  // longer backed by the meter. It stays the "best known" tag; after a second
+  // such reply in a row (one can be a fluke timeout) it counts as unconfirmed.
+  _configUnresolved() {
+    this._confMode = null;
+    this._confQualified = false;
+    if (++this._confUnresolved >= 2) this._modeConfirmedAt = 0;
+  }
+
+  // ':DMM:CONFigure?' query timeout: the configured maximum until the
+  // firmware has shown how fast it answers, then a margin over the slowest
+  // reply seen. A CONFigure that is silent in some state (the AC/DC ones on
+  // the tester's unit) would otherwise cost the full timeout on every sync.
+  _confTimeout() {
+    const cap = this._confQueryTimeoutMs;
+    if (this._confReplies < 2) return cap;
+    return Math.max(Math.min(200, cap), Math.min(cap, this._confLatencyMs * 4 + 150));
+  }
+
+  _noteConfReply(latencyMs) {
+    this._confReplies++;
+    if (latencyMs > this._confLatencyMs) this._confLatencyMs = latencyMs;
+  }
+
+  // One ':DMM:CONFigure?' round trip. Returns the mode it named (null:
+  // silent, unmapped, or the slot was taken by a late ':READ?' answer).
+  async _syncConfig(force) {
+    const t0 = Date.now();
+    const conf = await this._querySCPI(':DMM:CONFigure?', this._confTimeout());
+    this._confSyncedAt = Date.now();
+    this._dbg(':DMM:CONFigure? → ' + (conf === null ? 'timeout' : JSON.stringify(String(conf).slice(0, 40))));
+    if (conf === null) {
+      // Its answer may still land — in the next query's slot, after that
+      // query's own reply. _confOwed() tells a non-reading line there that it
+      // is the echo, not garbage.
+      this._confOutstanding = true;
+      this._confOutstandingAt = Date.now();
+      this._confSentAt = t0;
+      this._configUnresolved();
+      return null;
+    }
+    this._confOutstanding = false;
+    this._noteConfReply(Date.now() - t0);
+    this._confAnswers = true;
+    return this._adoptConfigReply(String(conf), force, { slow: this._slowOwed() });
+  }
+
+  // A reply landed in the CONFigure slot. flags = what is still owed
+  // (_slowOutstanding): a slow ':READ?' answer can arrive here instead of its
+  // own (timed-out) query — it is a reading then, not an echo, and says
+  // nothing about CONFigure. flags.conf: this is the answer of a CONFigure
+  // query that had already timed out.
+  _adoptConfigReply(text, force, flags = null) {
+    if (flags && flags.slow) {
+      const lateReading = this._parseOWONHDS(text);
+      if (lateReading && lateReading.named) {
+        this._dbg('late :READ? answer adopted as a reading (' + lateReading.mode + ')');
+        this._slowOutstanding = false;
+        this._lastPolledMode = lateReading.mode;
+        this._labeledAt = Date.now();
+        this._noteLabeled(text, lateReading, false);
+        this._dispatchReading(this._applyCalibration(lateReading));
+        this._configUnresolved();
+        return null;
+      }
+    }
+    const mode = this._syncModeFromConfig(text);
+    if (!mode) {
+      this._configUnresolved();
+      return null;
+    }
+    const late = !!(flags && flags.conf);
+    if (late) {
+      this._dbg('late :DMM:CONFigure? answer adopted (' + mode + ', ' + (Date.now() - this._confSentAt) + 'ms)');
+      this._confAnswers = true;
+      this._noteConfReply(Date.now() - this._confSentAt);
+    }
+    // A CONFigure slower than even the widened timeout stalls every sync for
+    // the whole timeout: sync at the slow cadence until an answer is in time.
+    this._confWasLate = late;
+    // The meter is reading one function while CONFigure claims another (a
+    // stale echo right after a front-panel change): the reading wins, and the
+    // fast lane — which depends on CONFigure — stays off. Only a RECENT
+    // labeled reading is evidence, and only one newer than the last CONFigure
+    // reply that named a function — since then the fast lane has been running
+    // and the labeled reading is history.
+    const readingWins = this._lastPolledMode !== null && Date.now() - this._labeledAt <= 3000 &&
+      this._labeledAt > this._confResolvedAt && mode !== this._lastPolledMode;
+    if (readingWins) {
+      this._dbg('CONFigure says ' + mode + ' but the meter reads ' + this._lastPolledMode +
+        ' — staying on labeled readings');
+      this._lastSCPIMode = this._lastPolledMode;
+      this._configUnresolved();
+      return null;
+    }
+    this._confUnresolved = 0;
+    this._confMode = mode;
+    this._confQualified = !this._acProbeWanted;
+    this._confModeSeen = true;
+    this._confResolvedAt = Date.now();
+    this._confirmMode(mode, force);
+    return mode;
+  }
+
+  // The meter just confirmed which function is active. A reading tagged
+  // before this may have been showing the previous function, so on a change
+  // — or on demand — the current reading is re-issued with the confirmed
+  // mode/unit right away instead of waiting for the next poll.
+  _confirmMode(mode, reemit) {
+    this._modeConfirmedAt = Date.now();
+    if (!reemit || this._hold || !this._lastReading) return;
+    const unit = this._scpiUnitFor(mode);
+    const r = { ...this._lastReading, mode, unit, modeAt: this._modeConfirmedAt };
+    r.display = r.ol ? 'OL'
+      : (r.relative ? this._formatDisplay(r.value, unit, mode) : this._formatSI(r.value, unit));
+    this._emit('reading', r);
   }
 
   _decodeASCII(bytes) {
@@ -1082,6 +1365,10 @@ class Multimeter {
     // onto a dialect the current meter state doesn't answer.
     this._scpiReadCmd = null;
     this._scpiGarbage = 0;
+    this._lastPolledMode = null;
+    this._lastBareValue = null;
+    this._labeledAt = 0;
+    this._polledOnce = false;
     this._emit('status', 'OWON HDS — activating DMM SCPI mode');
     this._dbg('SCPI session init — probing :SCPI:DISP? and *IDN?');
     (async () => {
@@ -1105,6 +1392,12 @@ class Multimeter {
       this._dbgHadReading = false;
       this._lastGoodPollAt = Date.now();
       this._scpiPollTimer = setInterval(() => this._pollREAD(), this._pollIntervalMs);
+      // First poll = first reading right away, then (same serialized tick, so
+      // the timer can't collide with it) ask the active function and re-issue
+      // that reading with the confirmed mode: the display opens on the meter's
+      // real mode instead of the DCV default (tester: "changing to AC …
+      // doesn't make it switch"), without delaying the first reading.
+      this._syncWanted = true;
       this._pollREAD();
     })();
   }
@@ -1121,89 +1414,158 @@ class Multimeter {
       // dialect first and lock onto whichever replies.
       const FAST = ':DMM:MEAS?', SLOW = ':READ?';
       let cmd = this._scpiReadCmd || FAST;
-      // Mode refresh for bare-number dialects: ':DMM:MEAS?' replies carry no
-      // function label, so a knob turn would never leave DCV (tester report,
-      // V11 firmware). ':DMM:CONFigure?' fixes that — but if the firmware
-      // never answers it, interleave a labeled ':READ?' probe every 8th poll
-      // instead. The probe REPLACES the reading query for that tick.
-      if (cmd === FAST && !this._readProbeDisabled && !this._confModeSeen &&
-        this._confTries >= 2 && (++this._readProbeTicks % 8) === 0) {
+      // Mode lane (only while the dialect is unlocked — a locked ':READ?'
+      // dialect is the sole reading source and asks CONFigure itself when
+      // its replies carry no function). Fast lane while CONFigure fully
+      // names the function; otherwise the labeled ':READ?' reply IS the
+      // reading — a trial until the dialect proves itself, then every tick.
+      // The session's very first poll is always a plain reading: something on
+      // the display right away, and it tells whether the fast dialect works.
+      // Once ':READ?' proved itself there is no gap between labeled readings.
+      // (A fast dialect that names the function itself needs no other source.)
+      let trial = false;
+      if (this._polledOnce && !this._scpiReadCmd && this._fastKind !== 'named' &&
+        !this._confResolves() && (this._labeledOk || this._probeDue())) {
         cmd = SLOW;
+        trial = !this._labeledOk;
+        this._probeAt = Date.now();
       }
-      // Targeted probe: the CONFigure sync hit a qualifier-less
-      // voltage/current echo ('VOLTage' bare, range-style '20V') or a
-      // reply the mapper can't read at all — DC is assumed / the old mode
-      // kept until one labeled query tells us the SELECT button's AC/DC
-      // state or the knob's actual function. Runs once per sync,
-      // replacing that tick's reading.
-      if (cmd === FAST && !this._readProbeDisabled &&
-        (this._acProbeWanted || this._modeProbeWanted)) {
-        this._acProbeWanted = false;
-        this._modeProbeWanted = false;
-        cmd = SLOW;
-        this._acProbeSent = true;
-      }
-      let line = await this._querySCPI(cmd, this._transport === 'usb' ? 1000 : 800);
+      this._lastPollCmd = cmd;
+      let line = await this._querySCPI(cmd, cmd === SLOW ? (trial ? this._trialTimeoutMs : this._probeTimeoutMs)
+        : (this._transport === 'usb' ? 1000 : 800));
+      let askedSlow = cmd === SLOW;
       if (line === null && cmd === FAST && !this._scpiReadCmd) {
         this._scpiReadCmd = SLOW;
+        askedSlow = true;
+        this._lastPollCmd = SLOW;
         line = await this._querySCPI(this._scpiReadCmd, 1000);
         if (line === null) this._scpiReadCmd = null; // neither dialect — keep probing
       }
-      const reading = line !== null ? this._parseOWONHDS(line) : null;
+      let reading = line !== null ? this._parseOWONHDS(line) : null;
+      // A line that is no reading while a CONFigure answer is still owed is
+      // that late echo — whichever query's slot it happened to land in.
+      const lateEcho = line !== null && !reading && this._confOwed();
+      if (askedSlow) {
+        // A timed-out ':READ?' stays "outstanding" until a labeled line
+        // actually shows up — a fast reading landing in between must not
+        // pass for it. Any answer to a ':READ?' clears it.
+        this._slowOutstanding = line === null || lateEcho;
+        this._slowOutstandingAt = Date.now();
+      }
+      if (lateEcho) {
+        this._confOutstanding = false;
+        this._scpiGarbage = 0;
+        this._adoptConfigReply(line, false, { conf: true });
+      } else if (cmd === SLOW) {
+        this._noteLabeled(line, reading, trial);
+      } else if (reading) {
+        // The fast dialect answers bare numbers. A LABELED line here while a
+        // ':READ?' answer is outstanding is that late answer — proof that the
+        // labeled dialect works (it was too slow, not dead), whichever order
+        // the meter's two replies arrived in. (If the fast dialect carries a
+        // unit itself, only a line that NAMES a function can be that answer.)
+        const lateAnswer = reading.labeled && this._slowOwed() &&
+          this._fastKind !== 'named' && (reading.named || this._fastKind === 'bare');
+        if (lateAnswer) {
+          this._slowOutstanding = false;
+          this._noteLabeled(line, reading, true);
+        } else {
+          // …otherwise this is the fast dialect's own reply: remember what it carries
+          this._fastKind = reading.named ? 'named' : (reading.labeled ? 'unit' : 'bare');
+        }
+      }
+      // The display asked the meter to re-confirm the function
+      // (requestModeSync). This tick serves it: either the reply names the
+      // function itself, or CONFigure is asked right below.
+      const force = this._syncWanted;
+      // A reading the previous tick held back (key-press sniff, below) while
+      // it asked the labeled ':READ?': that reply named nothing, so the held
+      // reading goes out after all, tagged as the parser found it
+      const heldJump = this._heldJump;
+      this._heldJump = null;
+      if (heldJump !== null && !(reading && reading.labeled) &&
+        Date.now() - this._heldJumpAt < 3000) reading = this._parseOWONHDS(heldJump);
       if (reading) {
-        if (cmd === SLOW) {
-          // Deliberate labeled probe — a labeled reply proves ':READ?' works
-          // and carries the function; repeated failures mean it doesn't.
-          if (!this._readProbeDisabled) this._dbg('mode probe :READ? → ' + reading.mode);
-          this._readProbeDisabled = false;
-          this._acProbeSent = false;
-          // An OL reply keeps the previous mode/flavor — uninformative. A
-          // run of them must not keep the per-sync probe queue spinning.
-          if (reading.ol) this._probeOls++; else this._probeOls = 0;
-          // Settle the AC/DC flavor from a real (non-OL) labeled reading —
-          // OL keeps _lastSCPIMode and would report a stale flavor.
-          if (!reading.ol && (reading.mode === 'ACV' || reading.mode === 'DCV' ||
-            reading.mode === 'ACA' || reading.mode === 'DCA')) {
-            const fam = reading.mode === 'ACV' || reading.mode === 'DCV' ? 'volt' : 'curr';
-            const want = reading.mode.startsWith('AC') ? 'ac' : 'dc';
-            if (this._scpiFlavor[fam] !== want) {
-              this._dbg('flavor ' + fam + ': ' + (this._scpiFlavor[fam] || 'unknown') + ' → ' + want);
-            }
-            this._scpiFlavor[fam] = want;
-          }
-        }
-        if (!this._dbgHadReading) {
-          this._dbgHadReading = true;
-          this._dbg('first reading: ' + reading.display + ' ' + reading.mode +
-            (this._scpiReadCmd ? ' (dialect ' + this._scpiReadCmd + ')' : ''));
-        }
         this._scpiFails = 0;
         this._scpiGarbage = 0;
         this._lastGoodPollAt = Date.now();
-        this._dispatchReading(this._applyCalibration(reading));
-        // ':DMM:MEAS?' replies are bare numbers with no unit — sync the
-        // active function from ':DMM:CONFigure?' so mode tracking survives
-        // knob turns. Cadence: ~1 s once the firmware proved it answers the
-        // query (the tester measured 2-3 s at the old flat 3 s cadence and
-        // asked for less), 3 s while unproven so a silent query can't eat a
-        // poll slot every second. The gate is the dialect THIS poll used:
-        // v6.0.22 checked _scpiReadCmd, which stays null when the fast
-        // dialect answers from poll #1 — so the sync never ran and the mode
-        // was stuck on DCV (tester report).
-        const confEvery = Math.max(2, Math.round(
-          (this._confModeSeen ? this._confProvenMs : this._confSyncMs) / this._pollIntervalMs));
-        if (cmd === FAST && ++this._scpiConfTicks >= confEvery) {
-          this._scpiConfTicks = 0;
-          const conf = await this._querySCPI(':DMM:CONFigure?', this._confQueryTimeoutMs);
-          this._dbg(':DMM:CONFigure? → ' + (conf === null ? 'timeout' : JSON.stringify(String(conf).slice(0, 40))));
-          if (conf && this._syncModeFromConfig(conf)) {
-            this._confModeSeen = true;
-            this._confTries = 0;
+        const bare = cmd === FAST || !reading.labeled;
+        const confFast = (this._confModeSeen || this._confAnswers) && this._confUnresolved < 2 && !this._confWasLate;
+        // Key-press sniff. A function-less reading that changed by three
+        // orders of magnitude (4700 Ω → 0.0003 "Ω") is a key press on the
+        // meter until CONFigure says otherwise — as is the session's first
+        // reading, whose function is a plain guess so far. It is held back
+        // until the meter has named the function — CONFigure first, the
+        // labeled ':READ?' right after (finally, below) when CONFigure is
+        // silent — so a value never reaches the display under a label that
+        // is not the meter's (tester: "displays the DC value, but the icon
+        // still shows resistance"; "changing to AC … doesn't make it switch").
+        // The sniff needs a CONFigure that answers quickly: a slow one would
+        // stall the poll on every noisy reading.
+        const jumped = bare && confFast && this._confLatencyMs <= 250 &&
+          Multimeter._valueJump(this._lastBareValue, reading.value);
+        const first = !this._firstNamed;
+        const needsName = jumped || (first && bare && this._modeConfirmedAt === 0);
+        this._lastBareValue = bare ? reading.value : null;
+        let held = false, named = false;
+        // A jumped reading always gets its own CONFigure round trip: one that
+        // finished before it arrived may predate the key press. (The gap only
+        // keeps a reading that jumps on every poll from re-asking endlessly.)
+        if (needsName && (!jumped || Date.now() - this._jumpSyncAt >= this._confJumpGapMs)) {
+          named = true;
+          if (jumped) this._jumpSyncAt = Date.now(); else this._firstNamed = true;
+          await this._syncConfig(false);
+          if (this._confResolves()) {
+            reading = this._parseOWONHDS(line); // out under the function CONFigure just named
           } else {
-            this._confTries++;
+            this._modeConfirmedAt = 0; // nothing names it (yet): the tag is a guess
+            this._chainLane = this._fastKind !== 'named' && (this._labeledOk || this._probeDue());
+            held = this._chainLane;
+            if (held) { this._heldJump = line; this._heldJumpAt = Date.now(); }
+            else reading = this._parseOWONHDS(line);
           }
         }
-      } else if (line !== null) {
+        if (!held) {
+          if (!this._dbgHadReading) {
+            this._dbgHadReading = true;
+            this._dbg('first reading: ' + reading.display + ' ' + reading.mode +
+              (this._scpiReadCmd ? ' (dialect ' + this._scpiReadCmd + ')' : '') +
+              (reading.labeled || reading.modeAt ? '' : ' — function NOT named by the meter (guess)'));
+          }
+          this._dispatchReading(this._applyCalibration(reading));
+        }
+        if (bare) {
+          // A reply that carries no function — ':DMM:MEAS?' answers bare
+          // numbers, and so does a locked ':READ?' dialect on some firmware.
+          // Sync the active function from ':DMM:CONFigure?' so mode tracking
+          // survives front-panel changes. Cadence: ~1 s once the firmware
+          // proved it answers the query (the tester measured 2-3 s at the old
+          // flat 3 s cadence and asked for less); 3 s while unproven — and
+          // again while it keeps coming back silent, since each such round
+          // trip costs the whole query timeout — so it can't eat a poll slot
+          // every second. Counted in time, not polls: a ':READ?' poll blocks
+          // for a whole conversion. (The gate is the dialect THIS poll used:
+          // v6.0.22 checked _scpiReadCmd, which stays null when the fast
+          // dialect answers from poll #1 — so the sync never ran and the mode
+          // was stuck on DCV.)
+          const confDue = Date.now() - this._confSyncedAt >= (confFast ? this._confProvenMs : this._confSyncMs);
+          if ((force && !named) || (!held && confDue)) {
+            this._syncWanted = false;
+            await this._syncConfig(force);
+          }
+        } else {
+          this._syncWanted = false; // the reply named the function itself
+          if (!this._scpiReadCmd) {
+            // Labeled lane: the function arrives with every reading, so
+            // CONFigure is only asked whether it can take over again (fast
+            // lane) — right after the function changed, and now and then.
+            const changed = reading.mode !== this._lastPolledMode;
+            this._lastPolledMode = reading.mode;
+            this._labeledAt = Date.now();
+            if (changed || Date.now() - this._confSyncedAt >= this._confRetryMs) await this._syncConfig(false);
+          }
+        }
+      } else if (line !== null && !lateEcho) {
         // Non-null but unparseable — the locked dialect answers with
         // something this firmware state doesn't describe as a reading
         // (e.g. a CSV-style reply). Switch to the other dialect; a locked
@@ -1217,12 +1579,6 @@ class Multimeter {
             ' (sample: ' + JSON.stringify(String(line).slice(0, 40)) + ')');
         }
       } else {
-        if (cmd === SLOW && ++this._slowProbeFails >= 3) {
-          // ':READ?' never answers on this firmware — stop burning poll
-          // slots on the labeled probe; CONFigure remains the mode source.
-          this._readProbeDisabled = true;
-          this._dbg('mode probe :READ? silent 3× — disabled (mode via :DMM:CONFigure? only)');
-        }
         this._scpiFails++;
         // Judge the link by time since the last good reading, not by poll
         // count — at a 100 ms poll rate a slow-but-alive meter would rack
@@ -1241,6 +1597,8 @@ class Multimeter {
       }
     } finally {
       this._scpiBusy = false;
+      this._polledOnce = true;
+      if (this._chainLane) { this._chainLane = false; this._pollREAD(); }
     }
   }
 
@@ -1369,39 +1727,150 @@ class Multimeter {
     const s = line.trim();
     if (!s) return;
     if (this._scpiPending) {
+      // The query's own slot — its caller reads the line (and checks whether
+      // it is really a late answer to something else: _slowOutstanding).
       const p = this._scpiPending;
       this._scpiPending = null;
       p.resolve(s);
       return;
     }
-    // Unsolicited line (e.g. a late ':SCPI:DISP?' reply) — parse if it's a reading
+    // Unsolicited line (no query of this session is waiting for it). Only the
+    // late answer of this session's own timed-out ':READ?' is a live reading
+    // here. A reading nobody asked for is history — typically the previous
+    // session's last ':READ?' answer still in the pipe when BoardScope was
+    // reopened (that query blocks until the meter's next conversion): it
+    // names the function the meter had THEN, so it is neither shown nor
+    // allowed to pass for a confirmation.
+    const lastMode = this._lastSCPIMode, confirmedAt = this._modeConfirmedAt;
+    const owed = this._slowOwed();
     const r = this._parseOWONHDS(s);
-    if (r) this._dispatchReading(this._applyCalibration(r));
+    if (r) {
+      if (!owed) {
+        this._lastSCPIMode = lastMode; // parsing it confirmed nothing
+        this._modeConfirmedAt = confirmedAt;
+        this._dbg('stale reply discarded ' + JSON.stringify(s.slice(0, 40)));
+        return;
+      }
+      // A labeled line while a ':READ?' answer is outstanding is that late
+      // answer: proof that the labeled dialect works (it was too slow, not
+      // dead). A fast dialect that labels its own replies cannot be told
+      // apart here — unless it NAMES the function, which makes it a mode
+      // source of its own.
+      if (r.labeled && !this._scpiReadCmd) {
+        if (this._fastKind !== 'named' && (r.named || this._fastKind === 'bare')) {
+          this._slowOutstanding = false;
+          this._noteLabeled(s, r, true);
+        }
+      }
+      this._dispatchReading(this._applyCalibration(r));
+      return;
+    }
+    // Not a reading, while a CONFigure answer is still owed: that late echo
+    if (this._confOwed()) {
+      this._confOutstanding = false;
+      this._adoptConfigReply(s, false, { conf: true });
+    }
   }
 
-  // Parse ':READ?' responses: "[label=][sign]number[prefix]unit"
-  // e.g. "V=28.00mV" → 0.028 V DCV · "R=4.700kΩ" → 4700 Ω · "I=10.5uA" → 1.05e-5 A
+  // Is the answer of a timed-out ':READ?' still owed? (It expires: a
+  // ':READ?' that is dead never sends one.)
+  _slowOwed() {
+    return this._slowOutstanding && Date.now() - this._slowOutstandingAt < 5000;
+  }
+
+  // …that of a timed-out CONFigure query? (A CONFigure that is silent in a
+  // state never sends one.)
+  _confOwed() {
+    return this._confOutstanding && Date.now() - this._confOutstandingAt < 2500;
+  }
+
+  // Meaning of the function word(s) in front of a reading value: a mode, a
+  // bare coupling ('ac'/'dc' — the unit names the family), a family hint
+  // ('v'/'a' — coupling still open), or null when the word is no function.
+  _tokenMeaning(tok) {
+    if (!tok) return null;
+    if (/^~v~?$|^v~$/.test(tok)) return 'ACV'; // '~V' — the meter's own AC symbol
+    if (/^~a~?$|^a~$/.test(tok)) return 'ACA';
+    const map = this._mapFunctionText(tok);
+    if (map) {
+      if (/^(dc|ac)$/.test(tok)) return tok;
+      if (!map.qualified) return map.mode === 'DCV' ? 'v' : 'a';
+      return map.mode;
+    }
+    // short labels of the 'label=value' style that the vocabulary can't see
+    if (/^(d|di)$/.test(tok)) return 'DIODE';
+    if (tok === 'va') return 'ACV';
+    if (tok === 'ia' || tok === 'aac') return 'ACA';
+    if (tok === 'adc') return 'DCA';
+    if (/^bee?$|^con$/.test(tok)) return 'CONT';
+    if (/^c$|^ca$/.test(tok)) return 'CAP';
+    if (/^f$|^frq$|^hz$/.test(tok)) return 'FREQ';
+    if (/^t$|^tmp$|^°c$/.test(tok)) return 'TEMP';
+    if (tok === 'r') return 'OHM';
+    if (tok === 'dut' || tok === '%') return 'DUTY';
+    return null;
+  }
+
+  static _splitFamily(mode) {
+    return (mode === 'ACV' || mode === 'DCV') ? 'VOLT' : (mode === 'ACA' || mode === 'DCA') ? 'CURR' : null;
+  }
+
+  // Did a function-less reading jump — three orders of magnitude, or between
+  // a number and OL? A key press on the meter does that (4700 Ω → 0.0003
+  // "Ω"); a measurement within one function rarely does.
+  static _valueJump(prev, next) {
+    if (prev === null || prev === undefined) return false;
+    const wasNum = isFinite(prev), isNum = isFinite(next);
+    if (wasNum !== isNum) return true;
+    if (!isNum) return false;
+    const lo = Math.min(Math.abs(prev), Math.abs(next)), hi = Math.max(Math.abs(prev), Math.abs(next));
+    return hi / (lo || 1e-12) >= 1000;
+  }
+
+  // V/A reading with no coupling of its own ('V=28.00mV', '3.30V'): a
+  // CONFigure reply that spelled out AC/DC for this family decides, else DC.
+  _voltAmpMode(fam, flavor) {
+    if (!flavor && this._confQualified && Multimeter._splitFamily(this._confMode) === fam) {
+      flavor = this._confMode.startsWith('AC') ? 'ac' : 'dc';
+    }
+    return fam === 'VOLT' ? (flavor === 'ac' ? 'ACV' : 'DCV') : (flavor === 'ac' ? 'ACA' : 'DCA');
+  }
+
+  // Parse one reading line. Shapes in the wild:
+  //   '<function> <value><unit>'  OWON's documented ':READ?' shape ('DCV 0.300000V')
+  //   '<label>=<value><unit>'     'V=28.00mV' · 'Va=230Vac' · 'BEEP=0.001Ω'
+  //   '<value><unit>'             '225nF'
+  //   bare number                 '3.30' / '5.02E-5' — base units, function unchanged
+  //   overload                    'OL' (optionally with its function: 'ACV OL')
+  // A line that names its function is `labeled` and stamped modeAt = now;
+  // a bare number inherits the last mode and its last confirmation time.
   _parseOWONHDS(s) {
     if (!s) return null;
     // 'Ω'/'µ' as raw UTF-8 bytes surviving a non-decoder path ("Î©"/"Âµ")
     const str = s.trim().replace(/Î©/g, 'Ω').replace(/Âµ/g, 'µ');
 
-    // Overload — keep the last known function so UI/stats stay consistent
-    if (!/\d/.test(str) && /ol/i.test(str)) {
-      const mode = this._lastSCPIMode || 'DCV';
-      this._lastSCPIMode = mode;
+    // Function word(s) in front of the value: 'DCV 0.300000V', 'V DC 3.3V', 'Va=230V'
+    let tok = '';
+    let rest = str;
+    const lead = str.match(/^(?:[A-Za-z~Ωωµ°%_\-]{1,12}[\s=]+){1,2}/);
+    if (lead) {
+      tok = lead[0].toLowerCase().replace(/[^a-z~Ωωµ°%]/g, '');
+      rest = str.slice(lead[0].length).trim();
+    }
+    const tm = this._tokenMeaning(tok);
+    const named = !!tm && tm !== 'v' && tm !== 'a' && tm !== 'ac' && tm !== 'dc';
+
+    // Overload — keep the last known function so UI/stats stay consistent,
+    // unless the reply names it ('ACV OL')
+    if (/^[+\-]?(?:o\.?l|overload)$/i.test(rest)) {
+      const mode = named ? tm : (this._lastSCPIMode || 'DCV');
+      const now = Date.now();
+      if (named) { this._lastSCPIMode = mode; this._modeConfirmedAt = now; }
       return {
         value: Infinity, mode, unit: this._scpiUnitFor(mode), ol: true, negative: false,
-        timestamp: Date.now(), stable: false, display: 'OL', protocol: 'owon-hds',
+        timestamp: now, stable: false, display: 'OL', protocol: 'owon-hds',
+        labeled: named, named, modeAt: named ? now : this._modeConfirmedAt,
       };
-    }
-
-    let label = '';
-    let rest = str;
-    const eq = str.indexOf('=');
-    if (eq > 0 && eq <= 5) {
-      label = str.slice(0, eq).trim().toLowerCase();
-      rest = str.slice(eq + 1).trim();
     }
 
     const m = rest.match(/^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*([A-Za-zμµ°%Ω]*)/);
@@ -1427,40 +1896,49 @@ class Multimeter {
     const uf = unit.match(/^(V|A)(AC|DC)$/i);
     if (uf) { unitFlavor = uf[2].toLowerCase(); unit = uf[1]; }
 
-    const l = label;
-    const isDiode = /^d(io)?$/.test(l);
+    const FAM = { V: 'VOLT', A: 'CURR', 'Ω': 'OHM', F: 'CAP', Hz: 'FREQ', '°C': 'TEMP', C: 'TEMP', '%': 'DUTY' };
+    const fam = FAM[unit] || null;
     let mode;
-    if (unit === 'Ω') mode = /bee|con/.test(l) ? 'CONT' : (isDiode ? 'DIODE' : 'OHM');
-    else if (unit === 'V') {
-      mode = (unitFlavor === 'ac' || /ac|^va$/.test(l)) ? 'ACV' : (isDiode ? 'DIODE' : 'DCV');
+    let labeled;
+    if (fam) {
+      // The unit names the family; the function word refines it
+      labeled = true;
+      if (tm === 'DIODE' && fam === 'VOLT') mode = 'DIODE';
+      else if (tm === 'CONT' && fam === 'OHM') mode = 'CONT';
+      else if (fam === 'VOLT' || fam === 'CURR') {
+        const flavor = unitFlavor
+          || ((tm === 'ac' || tm === 'dc') ? tm : null)
+          || ((tm && Multimeter._splitFamily(tm) === fam) ? (tm.startsWith('AC') ? 'ac' : 'dc') : null);
+        mode = this._voltAmpMode(fam, flavor);
+      } else mode = fam;
+    } else if (tm && tm !== 'ac' && tm !== 'dc') {
+      // No unit — the function word alone names it ('DCV 0.3', 'BEEP 0.001')
+      labeled = true;
+      mode = (tm === 'v' || tm === 'a')
+        ? this._voltAmpMode(tm === 'v' ? 'VOLT' : 'CURR', null)
+        : tm;
+    } else if (tm) {
+      labeled = true; // bare 'ac'/'dc' word: the voltage position on this dial family
+      mode = this._voltAmpMode('VOLT', tm);
+    } else {
+      mode = this._lastSCPIMode || 'DCV'; // bare number — function unchanged
+      labeled = false;
     }
-    else if (unit === 'A') {
-      mode = (unitFlavor === 'ac' || /ac|^ia$|^aa$/.test(l)) ? 'ACA' : 'DCA';
-    }
-    else if (unit === 'F') mode = 'CAP';
-    else if (unit === 'Hz') mode = 'FREQ';
-    else if (unit === '°C' || unit === 'C') mode = 'TEMP';
-    else if (unit === '%') mode = 'DUTY';
-    else mode = this._lastSCPIMode || 'DCV'; // bare number — function unchanged
+    const now = Date.now();
     this._lastSCPIMode = mode;
+    if (labeled) this._modeConfirmedAt = now;
 
     // Numeric overload — some firmware replies with a huge value (≥ 9.9e37)
     // instead of the string 'OL' (threshold per Lab1717/owon-hds-usb_streamer,
     // verified against an HDS242)
-    if (Math.abs(value) >= 9.9e37) {
-      return {
-        value: Infinity, mode, unit: this._scpiUnitFor(mode), ol: true, negative: false,
-        timestamp: Date.now(), stable: false, display: 'OL', protocol: 'owon-hds',
-      };
-    }
-
     const outUnit = this._scpiUnitFor(mode);
-    const negative = value < 0;
+    const ol = Math.abs(value) >= 9.9e37;
     return {
-      value, mode, unit: outUnit, ol: false, negative,
-      timestamp: Date.now(), stable: false,
-      display: this._formatSI(value, outUnit),
+      value: ol ? Infinity : value, mode, unit: outUnit, ol, negative: !ol && value < 0,
+      timestamp: now, stable: false,
+      display: ol ? 'OL' : this._formatSI(value, outUnit),
       protocol: 'owon-hds',
+      labeled, named, modeAt: labeled ? now : this._modeConfirmedAt,
     };
   }
 
@@ -1551,6 +2029,9 @@ class Multimeter {
   // All protocol parsers funnel through here (same as existing FS9721 path)
 
   _dispatchReading(calibrated) {
+    // Frame protocols (FS9721 / OWON binary / Metex) name the function in
+    // every frame — only bare-number SCPI replies carry an older modeAt.
+    if (calibrated.modeAt === undefined) calibrated.modeAt = calibrated.timestamp;
     if (this._hold) {
       this._readingCount++;
       this._emit('reading', this._heldReading || calibrated);

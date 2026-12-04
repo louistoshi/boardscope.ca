@@ -68,6 +68,10 @@ console.log('2) _processBufferSCPI line assembly (CR, LF, CRLF, split chunks)');
   m._detectedProtocol = 'owon-hds';
   m.on('reading', r => readings.push(r));
   const feed = (str) => {
+    // These are answers to a ':READ?' of this session that just timed out —
+    // a line nobody asked for would be history and is discarded (see 14 N)
+    m._slowOutstanding = true;
+    m._slowOutstandingAt = Date.now();
     for (const ch of str) m._buffer.push(ch.charCodeAt(0));
     m._processBuffer();
   };
@@ -76,7 +80,9 @@ console.log('2) _processBufferSCPI line assembly (CR, LF, CRLF, split chunks)');
   feed('V=5.6');         // partial line…
   feed('78V\r\n');       // …completed + CRLF
   feed(':READ? lol\r\n'); // junk line ignored
-  check('4 readings assembled', readings.length === 4, `got ${readings.length}`);
+  check('3 readings assembled', readings.length === 3, `got ${readings.length}`);
+  check('junk line that merely contains "ol" is not an overload reading',
+    !readings.some(r => r.ol), readings.map(r => r.display).join(','));
   check('values 1.2/3.4/5.678',
     Math.abs(readings[0].value - 1.2) < 1e-9 &&
     Math.abs(readings[1].value - 3.4) < 1e-9 &&
@@ -261,6 +267,8 @@ Object.defineProperty(globalThis, 'navigator', {
     const fastPort = new MockHDSFast();
     navigator.serial.requestPort = async () => fastPort;
     const meter2 = new Multimeter();
+    meter2._confQueryTimeoutMs = 100; // CONFigure is silent on this firmware
+    meter2._trialTimeoutMs = 100;     // so is ':READ?' — keep its trials short
     const readings2 = [];
     meter2.on('reading', r => readings2.push(r));
     const ok2 = await meter2.connect(null, 'owon-hds');
@@ -414,13 +422,16 @@ Object.defineProperty(globalThis, 'navigator', {
     navigator.serial.getPorts = async () => [csvPort];
     const m6 = new Multimeter();
     m6.setPollInterval(60);
+    m6._confQueryTimeoutMs = 100;
+    m6._trialTimeoutMs = 100;
     const readings6 = [];
     m6.on('reading', r => readings6.push(r));
     const ok6 = await m6.connect(null, 'owon-hds');
     check('CSV-dialect meter connected', ok6 === true);
-    await sleep(2600); // session init (~700ms) + 5 garbage polls + rotation
-    check('rotated from garbage dialect to :READ?', m6._scpiReadCmd === ':READ?',
-      `cmd=${m6._scpiReadCmd}`);
+    await sleep(3000); // auto-detect (1.8 s) + session init + first polls
+    check('reads via labeled :READ? instead of hammering the garbage dialect',
+      m6._labeledOk === true && m6._lastPollCmd === ':READ?',
+      `labeledOk=${m6._labeledOk} cmd=${m6._lastPollCmd}`);
     check('readings flow after rotation', readings6.some(r => Math.abs(r.value - 9.99) < 1e-9),
       `got ${readings6.length} readings`);
     await m6.disconnect();
@@ -517,15 +528,21 @@ Object.defineProperty(globalThis, 'navigator', {
     const m8 = new Multimeter();
     m8._handshakeFirstMs = 300;
     m8._handshakeNextMs = 150;
+    m8._confQueryTimeoutMs = 100; // CONFigure silent on this firmware
+    m8._trialTimeoutMs = 100;     // so is ':READ?'
     m8.setPollInterval(100);
     const readings8 = [];
     m8.on('reading', r => readings8.push(r));
     const ok8 = await m8.connect();
     check('connect survives a stale packet on the endpoint', ok8 === true);
     await sleep(1800);
+    const display8 = r => `${r.mode} ${r.display}`;
     check('stale reading did not poison later replies',
       readings8.some(r => Math.abs(r.value - 3.3) < 1e-9),
-      readings8.map(r => r.display).join(','));
+      readings8.map(r => display8(r)).join(','));
+    check('…and is not shown at all (nobody in this session asked for it)',
+      !readings8.some(r => Math.abs(r.value - 99.99) < 1e-6),
+      readings8.map(r => display8(r)).join(','));
     await m8.disconnect();
 
     // C) slow reply past the poll timeout — arrives as a reading, not lost
@@ -543,6 +560,8 @@ Object.defineProperty(globalThis, 'navigator', {
     const m9 = new Multimeter();
     m9._handshakeFirstMs = 300;
     m9._handshakeNextMs = 150;
+    m9._confQueryTimeoutMs = 100; // CONFigure silent on this firmware
+    m9._trialTimeoutMs = 100;     // so is ':READ?'
     m9.setPollInterval(200);
     const readings9 = [];
     m9.on('reading', r => readings9.push(r));
@@ -953,28 +972,25 @@ Object.defineProperty(globalThis, 'navigator', {
     await mA.disconnect();
   }
   {
-    // B) direct queue/re-arm semantics
+    // B) direct semantics — what the last CONFigure reply lacked, and the
+    //    time-based (never session-long) probe pause
     const mP = new Multimeter();
     mP._syncModeFromConfig('AUTO');
-    check('unmapped reply queues a mode probe', mP._modeProbeWanted === true);
+    check('unmapped reply is flagged (no function named)', mP._modeProbeWanted === true);
     mP._syncModeFromConfig('CAPacitance');
-    check('mapped reply clears the queued probe', mP._modeProbeWanted === false);
-    mP._probeOls = 3;
+    check('mapped reply clears the flag', mP._modeProbeWanted === false);
+    mP._probeDullStreak = 3;
     mP._syncModeFromConfig('AUTO');
-    check('OL-stuck probe replies stop re-queueing', mP._modeProbeWanted === false);
+    check('an OL streak does not silence later unmapped replies', mP._modeProbeWanted === true);
     const mR2 = new Multimeter();
     mR2._readProbeDisabled = true;
-    mR2._syncModeFromConfig('AUTO');
-    check('disabled probe re-arms on unmapped reply (bounded)',
-      mR2._readProbeDisabled === false && mR2._modeProbeWanted === true && mR2._probeRearmLeft === 2);
-    mR2._readProbeDisabled = true;
-    mR2._syncModeFromConfig('AUTO');
-    mR2._readProbeDisabled = true;
-    mR2._syncModeFromConfig('AUTO');
-    mR2._readProbeDisabled = true;
-    mR2._syncModeFromConfig('AUTO');
-    check('re-arm budget exhausts — probes stay off',
-      mR2._readProbeDisabled === true && mR2._modeProbeWanted === false && mR2._probeRearmLeft === 0);
+    mR2._probePauseUntil = Date.now() + 400;
+    check('paused probe stays quiet inside its backoff', mR2._probeDue() === false);
+    await sleep(500);
+    check('…and re-arms by itself once the backoff elapsed (v6.0.25: 3 re-arms per session, then dead)',
+      mR2._probeDue() === true && mR2._readProbeDisabled === false);
+    mR2._probeAt = Date.now();
+    check('trials keep a gap so readings run in between', mR2._probeDue() === false);
   }
   {
     // C) CONFigure permanently unmapped + :READ? replies OL — probes must
@@ -1002,10 +1018,679 @@ Object.defineProperty(globalThis, 'navigator', {
     const okO = await mO.connect();
     check('auto+OL meter connected', okO === true);
     await sleep(2500);
-    check('OL probe replies counted to the bound', mO._probeOls >= 3, `ols=${mO._probeOls}`);
-    check('probe queue stopped at the OL bound', mO._modeProbeWanted === false);
+    check('OL probe replies counted to the bound', mO._probeDullStreak >= 3, `streak=${mO._probeDullStreak}`);
+    check('probe throttled at the bound (paused, not banned)', mO._readProbeDisabled === true);
     check('readings keep flowing through the OL probes', oReadings >= 5, `got ${oReadings}`);
     await mO.disconnect();
+  }
+
+  /* ── 14. v6.0.26 — Mirko round 4: "if I'm in RESISTANCE and press DC, the
+     software displays the DC value, but the icon in the upper-right corner
+     still shows resistance … the same happens with CAP and CONT. Switching
+     DC/AC doesn't work. Sometimes a SHORT alert appears underneath the
+     value."
+     Root cause: OWON's Multimeter SCPI document defines ':READ?' as
+     '<function> <value><unit>' — 'DCV 0.300000V' — and on this firmware it is
+     the ONLY reply that names the AC/DC state. The parser had rejected that
+     shape since v6.0.18, so every mode rescue of v6.0.23–25 was discarded as
+     unparseable, and the rescue probe had session-long dead ends on top. */
+  console.log('14) v6.0.26 — documented :READ? shape, labeled lane, no dead-end mode tracking');
+  {
+    // A) parser — OWON's documented '<function> <value><unit>' shapes
+    const mD = new Multimeter();
+    const cases = [
+      ['DCV 0.300000V', 0.3, 'DCV', 'V', '300 mV'],
+      ['ACV 230.0V', 230, 'ACV', 'V', '230 V'],
+      ['DCA 1.500A', 1.5, 'DCA', 'A', '1.5 A'],
+      ['ACA 125.0mA', 0.125, 'ACA', 'A', '125 mA'],
+      ['RES 4.7000E+03Ω', 4700, 'OHM', 'Ω', '4.7 kΩ'],
+      ['DIOD 0.578000V', 0.578, 'DIODE', 'V', '578 mV'],
+      ['BEEP 0.001Ω', 0.001, 'CONT', 'Ω', '1 mΩ'],
+      ['CAP 2.2500E-07F', 2.25e-7, 'CAP', 'F', '225 nF'],
+      ['FREQ 60.96kHz', 60960, 'FREQ', 'Hz', '60.96 kHz'],
+      ['TEMP 25.5°C', 25.5, 'TEMP', '°C', '25.5 °C'],
+      // coupling word + unit names the family
+      ['DC 0.300000V', 0.3, 'DCV', 'V', '300 mV'],
+      ['AC 0.300000V', 0.3, 'ACV', 'V', '300 mV'],
+      ['DC 1.5A', 1.5, 'DCA', 'A', '1.5 A'],
+      // other spellings seen in OWON gear
+      ['VDC 3.30V', 3.3, 'DCV', 'V', '3.3 V'],
+      ['VAC 230V', 230, 'ACV', 'V', '230 V'],
+      ['V DC 3.30V', 3.3, 'DCV', 'V', '3.3 V'],
+      ['V AC 230V', 230, 'ACV', 'V', '230 V'],
+      ['Diode 0.578V', 0.578, 'DIODE', 'V', '578 mV'],
+      ['Continuity 0.5Ω', 0.5, 'CONT', 'Ω', '500 mΩ'],
+      ['Resistance 470Ω', 470, 'OHM', 'Ω', '470 Ω'],
+      ['Capacitance 225nF', 2.25e-7, 'CAP', 'F', '225 nF'],
+      // function word with no unit
+      ['DCV 0.3', 0.3, 'DCV', 'V', '300 mV'],
+      ['ACV 0.3', 0.3, 'ACV', 'V', '300 mV'],
+      ['BEEP 0.001', 0.001, 'CONT', 'Ω', '1 mΩ'],
+      // overload that names its function
+      ['ACV OL', Infinity, 'ACV', 'V', 'OL'],
+    ];
+    for (const [input, val, mode, unit, display] of cases) {
+      mD._lastSCPIMode = null;
+      const r = mD._parseOWONHDS(input);
+      const valOk = val === Infinity ? (r && r.ol === true)
+        : (r && Math.abs(r.value - val) <= Math.abs(val) * 1e-9 + 1e-15);
+      check(`${input} → ${mode}`, valOk && r.mode === mode && r.unit === unit,
+        r ? `got ${r.value} ${r.mode} ${r.unit}` : 'null');
+      check('   display "' + display + '"', r && r.display === display, r && `got "${r.display}"`);
+      check('   stamped as meter-confirmed', r && r.labeled === true && r.modeAt === r.timestamp);
+    }
+    mD._lastSCPIMode = 'TEMP';
+    const bare = mD._parseOWONHDS('3.280');
+    check('bare number still keeps the last mode, flagged as inherited',
+      bare.mode === 'TEMP' && bare.labeled === false);
+    for (const bad of ['scpion', 'OWON,HDS242,26190843,V11.0.0', '', '---', 'V=', ':READ? lol', 'VOLTage DC']) {
+      check(`"${bad}" still rejected as a reading`, mD._parseOWONHDS(bad) === null);
+    }
+  }
+  {
+    // Mirko's HDS242 (V11 firmware), after the pyusb reference for this
+    // family: ':DMM:MEAS?' is a bare base-unit number; ':READ?' answers only
+    // after the next conversion; ':DMM:CONFigure?' names every function
+    // except the AC/DC ones.
+    const V11 = {
+      res:   { meas: '4700',   conf: 'RESistance',  doc: 'RES 4.7000E+03Ω', eq: 'R=4.700kΩ' },
+      cap:   { meas: '5.02E-8', conf: 'CAPacitance', doc: 'CAP 5.0200E-08F', eq: 'C=50.20nF' },
+      cont:  { meas: '0',      conf: 'CONTinuity',  doc: 'BEEP 0.000000Ω',  eq: 'BEEP=0.000Ω' },
+      dcv:   { meas: '0.0003', conf: null,          doc: 'DCV 3.0000E-04V', eq: 'V=0.3000mV' },
+      acv:   { meas: '0.0012', conf: null,          doc: 'ACV 1.2000E-03V', eq: 'Va=1.200mV' },
+    };
+    class MockV11USB extends MockUSBMeter {
+      // opts.fn: meter function · opts.style: ':READ?' shape ('doc' | 'eq')
+      // opts.vConf: CONFigure in the AC/DC states (null = silent, 'AUTO' = token
+      // naming no function) · opts.readDelay: ':READ?' blocks until the next
+      // conversion · opts.readDead: ':READ?' never answers
+      constructor(opts = {}) {
+        super();
+        this.fn = opts.fn || 'res';
+        this.style = opts.style || 'doc';
+        this.vConf = opts.vConf === undefined ? null : opts.vConf;
+        this.readDelay = opts.readDelay || 0;
+        this.readDead = !!opts.readDead;
+      }
+      _enqueue(cmd) {
+        const st = V11[this.fn];
+        const conf = (this.fn === 'dcv' || this.fn === 'acv') ? this.vConf : st.conf;
+        if (cmd === '*IDN?') this.reply('OWON,HDS242,26190843,V11.0.0');
+        else if (cmd === ':SCPI:DISP?') this.reply('scpiON');
+        else if (cmd === ':DMM:MEAS?') { this.measCount = (this.measCount || 0) + 1; this.reply(st.meas); }
+        else if (cmd === ':DMM:CONFigure?') { if (conf) this.reply(conf); }
+        else if (cmd === ':READ?') {
+          this.readCount = (this.readCount || 0) + 1;
+          if (!this.readDead) setTimeout(() => this.reply(st[this.style]), this.readDelay);
+        }
+      }
+    }
+    const tuneV11 = (m) => {
+      m._handshakeFirstMs = 200;
+      m._handshakeNextMs = 100;
+      m._confSyncMs = 240;
+      m._confProvenMs = 240;
+      m._confQueryTimeoutMs = 150;
+      m._probeTimeoutMs = 400;
+      m._probeGapMs = 0;
+      m._confRetryMs = 1000;
+      m.setPollInterval(80);
+    };
+    // Press a key on the meter and wait for the label to follow
+    const pressKey = async (rs, dev, fn, want, label, ms = 1500) => {
+      const from = rs.length;
+      const t0 = Date.now();
+      dev.fn = fn;
+      await sleep(ms);
+      const seen = rs.slice(from);
+      const idx = seen.findIndex(r => r.mode === want);
+      check(`${label} → ${want}`, idx >= 0 && seen[seen.length - 1].mode === want,
+        seen.map(r => r.mode).join(','));
+      return { seen, idx, t0 };
+    };
+
+    // B) end-to-end: the exact sequences from the report, CONFigure silent
+    //    in the AC/DC states, ':READ?' slow (~1 s conversion) + documented shape
+    for (const [style, vConf, tag] of [['doc', null, 'documented shape, CONFigure silent'],
+                                        ['eq', 'AUTO', 'Va= shape, CONFigure unmapped']]) {
+      const dev = new MockV11USB({ fn: 'res', readDelay: 120, style, vConf });
+      installUSB(dev);
+      const m = new Multimeter();
+      tuneV11(m);
+      const rs = [];
+      m.on('reading', r => rs.push({ ...r, at: Date.now() }));
+      const ok = await m.connect();
+      check(`V11 meter connected (${tag})`, ok === true);
+      await sleep(800);
+      check('RESISTANCE named by CONFigure → OHM',
+        rs.length > 2 && rs[rs.length - 1].mode === 'OHM', rs.map(r => r.mode).join(','));
+      check('the opening reading is not issued until CONFigure has named the function',
+        rs[0] && rs[0].mode === 'OHM' && rs[0].modeAt > 0 && !rs.some(r => r.mode !== 'OHM'),
+        rs.slice(0, 4).map(r => `${r.mode}@${r.modeAt}`).join(' '));
+
+      let p = await pressKey(rs, dev, 'dcv', 'DCV', 'DC key from RESISTANCE');
+      check(`…label follows within ~1 s (${p.seen[p.idx] && p.seen[p.idx].at - p.t0}ms, was stuck on OHM)`,
+        p.idx >= 0 && p.seen[p.idx].at - p.t0 < 1100);
+      check('…unit under the value switches Ω → V',
+        p.seen[p.idx] && p.seen[p.idx].unit === 'V' && /uV/.test(p.seen[p.idx].display),
+        p.seen[p.idx] && p.seen[p.idx].display);
+      p = await pressKey(rs, dev, 'acv', 'ACV', 'DC/AC key → AC');
+      check('…AC reads in volts', p.idx >= 0 && p.seen[p.idx].unit === 'V');
+      p = await pressKey(rs, dev, 'cap', 'CAP', 'CAP key');
+      p = await pressKey(rs, dev, 'dcv', 'DCV', 'DC key from CAP');
+      p = await pressKey(rs, dev, 'cont', 'CONT', 'CONT key');
+      p = await pressKey(rs, dev, 'dcv', 'DCV', 'DC key from CONT');
+      check('…no reading stays tagged CONT once the DC reading lands',
+        p.idx >= 0 && p.seen.slice(p.idx).every(r => r.mode !== 'CONT'));
+      check('…and no DC value is ever issued tagged CONT (held back until the meter names DC)',
+        p.idx >= 0 && !p.seen.slice(0, p.idx).some(r => Math.abs(r.value - 0.0003) < 1e-12),
+        p.seen.slice(0, p.idx).map(r => `${r.mode}=${r.value}`).join(','));
+      check('…the stale CONT-tagged window is short (no lasting false SHORT)',
+        p.idx >= 0 && p.idx < 8, `stale readings: ${p.idx}`);
+      await m.disconnect();
+
+      // Closing BS while the meter is on AC and reopening it: the label must
+      // not stay on the DCV default.
+      const dev2 = new MockV11USB({ fn: 'acv', readDelay: 120, style, vConf });
+      installUSB(dev2);
+      const m2 = new Multimeter();
+      tuneV11(m2);
+      const rs2 = [];
+      m2.on('reading', r => rs2.push(r));
+      await m2.connect();
+      await sleep(1500);
+      check('reopen on AC: the very first reading is ACV — the DCV default is never shown (was all session)',
+        rs2.length > 2 && rs2[0].mode === 'ACV' && !rs2.some(r => r.mode !== 'ACV'),
+        rs2.map(r => `${r.mode}@${r.modeAt}`).join(' '));
+      await m2.disconnect();
+    }
+
+    // C) ':READ?' dead + CONFigure silent: no source for the AC/DC label —
+    //    readings must keep flowing (bounded stalls), and the probe must
+    //    recover by itself when the firmware starts answering. v6.0.25 stayed
+    //    dead for the whole session after 3 timeouts.
+    {
+      const dev = new MockV11USB({ fn: 'res', readDead: true });
+      installUSB(dev);
+      const m = new Multimeter();
+      tuneV11(m);
+      m._trialTimeoutMs = 150;
+      m._probeGapMs = 600;         // readings run between silent trials
+      m._probePauseMs = 400;
+      m._probePauseMaxMs = 800;
+      const rs = [];
+      m.on('reading', r => rs.push({ ...r, at: Date.now() }));
+      await m.connect();
+      await sleep(800);
+      dev.fn = 'dcv';
+      const from = rs.length;
+      const trials0 = dev.readCount || 0;
+      await sleep(2400);
+      const seen = rs.slice(from);
+      const trials = dev.readCount - trials0;
+      check('readings keep flowing while :READ? is dead', seen.length >= 10, `got ${seen.length}`);
+      check('dead probe was tried, then throttled (no hammering)',
+        trials >= 3 && m.getDebugLog().some(l => /mode probe .*disabled/.test(l)), `trials=${trials}`);
+      check('…and stays a small share of the polls', seen.length >= 3 * trials,
+        `readings=${seen.length} trials=${trials}`);
+      check('diagnostics say why the label is stale',
+        m.getDebugLog().some(l => /mode probe .*disabled/.test(l)) &&
+        m.getDebugLog().some(l => /CONFigure\? → timeout/.test(l)));
+      check('stale label is marked unconfirmed while no source can name the function',
+        seen.length > 0 && seen[seen.length - 1].modeAt === 0, `modeAt=${seen.length && seen[seen.length - 1].modeAt}`);
+      dev.readDead = false;
+      await sleep(1800);
+      check(':READ? wakes up → DCV shown (v6.0.25: dead for the session)',
+        rs[rs.length - 1].mode === 'DCV', rs.slice(-6).map(r => r.mode).join(','));
+      await m.disconnect();
+    }
+
+    // D) a run of OL replies must not ban the probe: CONFigure never answers,
+    //    probes open in CONT → ':READ?' says OL; then the DC key.
+    {
+      class MockOLOnly extends MockUSBMeter {
+        constructor() { super(); this.fn = 'cont'; }
+        _enqueue(cmd) {
+          if (cmd === '*IDN?') this.reply('OWON,HDS242,26190843,V11.0.0');
+          else if (cmd === ':SCPI:DISP?') this.reply('scpiON');
+          else if (cmd === ':DMM:MEAS?') this.reply(this.fn === 'cont' ? 'OL' : '0.0003');
+          else if (cmd === ':READ?') this.reply(this.fn === 'cont' ? 'OL' : 'DCV 3.0000E-04V');
+        }
+      }
+      const dev = new MockOLOnly();
+      installUSB(dev);
+      const m = new Multimeter();
+      tuneV11(m);
+      m._probeDullPauseMs = 200;
+      m._probeDullPauseMaxMs = 400;
+      const rs = [];
+      m.on('reading', r => rs.push(r));
+      await m.connect();
+      await sleep(2000); // several OL replies — the probe throttles, it must not stop
+      check('OL replies throttle the probe, they do not ban it',
+        m._probeDullStreak >= 3 && rs[rs.length - 1].ol === true,
+        `streak=${m._probeDullStreak}`);
+      dev.fn = 'dcv';
+      await sleep(1500);
+      check('DC key after a run of OL replies still resolves (v6.0.25: _probeOls lock-out)',
+        rs[rs.length - 1].mode === 'DCV', rs.slice(-5).map(r => r.mode).join(','));
+      await m.disconnect();
+    }
+
+    // E) fast lane: on-demand mode confirmation (the display asks before it
+    //    raises a SHORT/rail hint on a reading whose tag may be stale)
+    {
+      class MockResUSB extends MockUSBMeter {
+        _enqueue(cmd) {
+          if (cmd === '*IDN?') this.reply('OWON,HDS242,26190843,V11.0.0');
+          else if (cmd === ':SCPI:DISP?') this.reply('scpiON');
+          else if (cmd === ':DMM:MEAS?') this.reply('0.0003');
+          else if (cmd === ':DMM:CONFigure?') { this.confCount = (this.confCount || 0) + 1; this.reply('CONTinuity'); }
+        }
+      }
+      const dev = new MockResUSB();
+      installUSB(dev);
+      const m = new Multimeter();
+      tuneV11(m);
+      m.setPollInterval(600);       // slow enough that no natural tick lands inside the check
+      m._confProvenMs = 5000;
+      const rs = [];
+      m.on('reading', r => rs.push({ ...r, at: Date.now() }));
+      await m.connect();
+      await sleep(700);
+      check('CONT named by CONFigure → fast lane', rs.length > 0 && rs[rs.length - 1].mode === 'CONT');
+      await sleep(650);             // let the in-flight poll finish
+      const c0 = dev.confCount;
+      const n0 = rs.length;
+      const tReq = Date.now();
+      m.requestModeSync();
+      await sleep(250);
+      const got = rs.slice(n0);
+      check('requestModeSync asks CONFigure right away', dev.confCount >= c0 + 1, `conf ${c0} → ${dev.confCount}`);
+      check('…and re-issues the current reading stamped with the fresh confirmation',
+        got.some(r => r.modeAt >= tReq - 5 && r.mode === 'CONT'),
+        got.map(r => `${r.mode}@${r.modeAt - tReq}`).join(' '));
+      check('…rate-limited: a second request inside the window is a no-op', (() => {
+        const c1 = dev.confCount;
+        m.requestModeSync();
+        return dev.confCount === c1;
+      })());
+      await m.disconnect();
+    }
+
+    // F) answers that land in another query's slot
+    {
+      const mF = new Multimeter();
+      mF._lastSCPIMode = 'OHM';
+      mF._confMode = 'OHM';
+      mF._confQualified = true;
+      const rsF = [];
+      mF.on('reading', r => rsF.push(r));
+      const lateRead = { slow: true, conf: false };  // a ':READ?' had timed out before this line
+      const lateConf = { slow: false, conf: true };  // a CONFigure query had timed out before this line
+      check('late labeled reply is used as a reading, not read as a CONFigure echo',
+        mF._adoptConfigReply('DCV 3.0000E-04V', false, lateRead) === null && rsF.length === 1 &&
+        rsF[0].mode === 'DCV' && mF._lastSCPIMode === 'DCV');
+      check('…CONFigure counts as unanswered (its own reply never came)',
+        mF._confResolves() === false);
+      rsF.length = 0;
+      check('echo carrying a value is an echo, not a duplicate reading',
+        mF._adoptConfigReply('VOLTage DC,+3.2800E+00', false) === 'DCV' && rsF.length === 0 &&
+        mF._confResolves() === true);
+      rsF.length = 0;
+      check('a named overload in that slot is the late reading too (AC key, open leads)',
+        mF._adoptConfigReply('ACV OL', false, lateRead) === null && rsF.length === 1 &&
+        rsF[0].mode === 'ACV' && rsF[0].ol === true && mF._confResolves() === false,
+        `${rsF.length} readings, resolves=${mF._confResolves()}`);
+      check('…and confirms the function — it does not throttle the labeled lane',
+        mF._labeledOk === true && mF._readProbeDisabled === false && mF._probeDullStreak === 0,
+        `labeledOk=${mF._labeledOk} paused=${mF._readProbeDisabled} dull=${mF._probeDullStreak}`);
+      mF._lastPolledMode = null;
+      check('a real echo still maps and resolves',
+        mF._adoptConfigReply('RESistance', false) === 'OHM' && mF._confResolves() === true);
+      check('…also when it is the late answer of a timed-out CONFigure query',
+        mF._adoptConfigReply('CAPacitance', false, lateConf) === 'CAP' && mF._confResolves() === true);
+      // the meter reads one function, CONFigure claims another: trust the reading
+      mF._lastPolledMode = 'ACV';
+      mF._labeledAt = Date.now();
+      mF._confResolvedAt = Date.now() - 1000; // …and it is newer than the last reply that named a function
+      mF._adoptConfigReply('VOLTage DC', false);
+      check('CONFigure contradicting a recent labeled reading does not take over',
+        mF._confResolves() === false && mF._lastSCPIMode === 'ACV');
+      mF._labeledAt = Date.now() - 10000;
+      check('…but a stale one (labeled lane long gone) no longer vetoes',
+        mF._adoptConfigReply('VOLTage DC', false) === 'DCV' && mF._confResolves() === true);
+      // …so does one older than a CONFigure reply that named a function since:
+      // the fast lane has been running, the labeled reading is history
+      mF._lastPolledMode = 'OHM';
+      mF._labeledAt = Date.now() - 500;
+      check('a labeled reading from before the fast lane took over is no veto either',
+        mF._adoptConfigReply('CAPacitance', false) === 'CAP' && mF._confResolves() === true);
+      // CONFigure query timeout follows the firmware's own answer speed
+      const mT = new Multimeter();
+      check('CONFigure timeout: the full maximum until the firmware showed its speed',
+        mT._confTimeout() === 600);
+      mT._noteConfReply(15); mT._noteConfReply(40);
+      check('…then a margin over the slowest reply seen (was a flat 600 ms per silent state)',
+        mT._confTimeout() === 310, `got ${mT._confTimeout()}`);
+      mT._noteConfReply(900); // a very late (adopted) answer widens it again
+      check('…and widens again when an answer turns out to be slow', mT._confTimeout() === 600);
+      mT._confQueryTimeoutMs = 150;
+      check('…never above the configured maximum', mT._confTimeout() === 150);
+    }
+
+    // G) an answer nobody can read is logged verbatim — next bug report
+    //    carries the exact string (the LOG button)
+    {
+      class MockOddUSB extends MockUSBMeter {
+        _enqueue(cmd) {
+          if (cmd === '*IDN?') this.reply('OWON,HDS242,26190843,V11.0.0');
+          else if (cmd === ':SCPI:DISP?') this.reply('scpiON');
+          else if (cmd === ':DMM:MEAS?') this.reply('0.0003');
+          else if (cmd === ':READ?') this.reply('FOO BAR BAZ');
+        }
+      }
+      const dev = new MockOddUSB();
+      installUSB(dev);
+      const m = new Multimeter();
+      tuneV11(m);
+      m._probeDullPauseMs = 200;
+      m._probeDullPauseMaxMs = 400;
+      await m.connect();
+      await sleep(1600);
+      check('unparseable :READ? reply is logged verbatim',
+        m.getDebugLog().some(l => /unparsed :READ\? reply "FOO BAR BAZ"/.test(l)),
+        m.getDebugLog().filter(l => /READ\?/.test(l)).join(' | '));
+      await m.disconnect();
+    }
+
+    // H) CONFigure answers, but slower than its query timeout: the late echo
+    //    lands in the next reading's slot. It must be adopted as the echo —
+    //    not counted as garbage (5 of those used to rotate the dialect for good).
+    {
+      class MockSlowConfUSB extends MockUSBMeter {
+        _enqueue(cmd) {
+          if (cmd === '*IDN?') this.reply('OWON,HDS242,26190843,V11.0.0');
+          else if (cmd === ':SCPI:DISP?') this.reply('scpiON');
+          else if (cmd === ':DMM:MEAS?') this.reply('4700');
+          else if (cmd === ':DMM:CONFigure?') {
+            this.confCount = (this.confCount || 0) + 1;
+            // quick at first (the timeout narrows to a margin over ~10 ms), then slower than that
+            setTimeout(() => this.reply('RESistance'), this.confCount <= 3 ? 10 : 500);
+          }
+        }
+      }
+      const dev = new MockSlowConfUSB();
+      installUSB(dev);
+      const m = new Multimeter();
+      tuneV11(m);
+      m._confQueryTimeoutMs = 600;   // the production maximum — this test is about how it narrows
+      m._trialTimeoutMs = 100;
+      const rs = [];
+      m.on('reading', r => rs.push(r));
+      await m.connect();
+      await sleep(1000);             // first three CONFigure syncs, each answered in ~10 ms
+      const narrowed = m._confTimeout();
+      check('CONFigure timeout narrowed to a margin over the firmware’s own quick answers',
+        narrowed >= 200 && narrowed <= 400, `got ${narrowed}`);
+      await sleep(2400);             // the 4th answer takes 500 ms — past that narrowed timeout
+      check('late CONFigure echo adopted — function resolved', m._confResolves() === true && m._lastSCPIMode === 'OHM',
+        `resolves=${m._confResolves()} mode=${m._lastSCPIMode}`);
+      check('…and the timeout widened so later syncs catch the answer in time', m._confTimeout() === 600,
+        `got ${m._confTimeout()}`);
+      check('…readings keep coming from the fast dialect (no garbage rotation)',
+        m._scpiReadCmd === null && m._lastPollCmd === ':DMM:MEAS?' && rs.length >= 10,
+        `cmd=${m._lastPollCmd} n=${rs.length}`);
+      check('…and logged', m.getDebugLog().some(l => /late :DMM:CONFigure\? answer adopted/.test(l)));
+      await m.disconnect();
+    }
+
+    // I) ':READ?' slower than a trial's timeout (the tester's meter blocks
+    //    until its next conversion): the late answer still proves the labeled
+    //    dialect works — it must not be written off as dead, even though a
+    //    fast reading lands in between (production trial gap).
+    {
+      const dev = new MockV11USB({ fn: 'res', readDelay: 300 });
+      installUSB(dev);
+      const m = new Multimeter();
+      tuneV11(m);
+      m._trialTimeoutMs = 120;       // shorter than the 300 ms ':READ?' answer
+      m._probeTimeoutMs = 600;
+      m._probeGapMs = 1500;          // production gap: a fast reading lands before the late answer
+      const rs = [];
+      m.on('reading', r => rs.push(r));
+      await m.connect();
+      await sleep(700);
+      dev.fn = 'dcv';
+      const t0 = Date.now();
+      await sleep(1800);
+      const first = rs.find(r => r.timestamp >= t0 && r.mode === 'DCV');
+      check('slow :READ? is recognized from its late answer → labeled lane',
+        m._labeledOk === true && rs[rs.length - 1].mode === 'DCV',
+        `labeledOk=${m._labeledOk} last=${rs[rs.length - 1].mode}`);
+      check(`…label follows in ${first ? first.timestamp - t0 : 'NEVER'}ms`, !!first && first.timestamp - t0 < 1300);
+      const since = first ? rs.indexOf(first) : rs.length;
+      check('…no reading falls back to the old tag once the labeled lane is up',
+        rs.slice(since).every(r => r.mode === 'DCV') && rs.slice(since).filter(r => r.labeled).length >= 2,
+        rs.slice(since).map(r => `${r.mode}${r.labeled ? '' : '*'}`).join(','));
+      await m.disconnect();
+    }
+
+    // J) labeled replies that stop naming a function are no reason to stay on
+    //    the slow lane
+    {
+      class MockHalfLabeledUSB extends MockUSBMeter {
+        _enqueue(cmd) {
+          if (cmd === '*IDN?') this.reply('OWON,HDS242,26190843,V11.0.0');
+          else if (cmd === ':SCPI:DISP?') this.reply('scpiON');
+          else if (cmd === ':DMM:MEAS?') { this.measCount = (this.measCount || 0) + 1; this.reply('0.0003'); }
+          else if (cmd === ':READ?') {
+            this.readCount = (this.readCount || 0) + 1;
+            this.reply(this.readCount <= 3 ? 'DCV 3.0000E-04V' : '3.0000E-04'); // label disappears
+          }
+        }
+      }
+      const dev = new MockHalfLabeledUSB();
+      installUSB(dev);
+      const m = new Multimeter();
+      tuneV11(m);
+      m._probeDullPauseMs = 4000;    // long enough to observe the fallback
+      const rs = [];
+      m.on('reading', r => rs.push(r));
+      await m.connect();
+      await sleep(900);              // 3 labeled replies → labeled lane
+      check('labeled lane taken while replies name the function', m._labeledOk === true && rs.some(r => r.labeled));
+      await sleep(900);              // replies went bare → back to the fast dialect
+      check('…and given up once they stop naming it (no slow lane for nothing)',
+        m._labeledOk === false && m._readProbeDisabled === true && m._lastPollCmd === ':DMM:MEAS?',
+        `labeledOk=${m._labeledOk} paused=${m._readProbeDisabled} cmd=${m._lastPollCmd}`);
+      check('…readings keep flowing', rs.length >= 8, `got ${rs.length}`);
+      await m.disconnect();
+    }
+
+    // K) the AC key with open leads: ':READ?' answers 'ACV OL'. The overload
+    //    carries the function word, so it confirms AC like any labeled reply —
+    //    it must not count as "names no function", throttle the labeled lane
+    //    and leave the AC label dimmed
+    {
+      class MockAcOpenUSB extends MockUSBMeter {
+        _enqueue(cmd) {
+          if (cmd === '*IDN?') this.reply('OWON,HDS242,26190843,V11.0.0');
+          else if (cmd === ':SCPI:DISP?') this.reply('scpiON');
+          else if (cmd === ':DMM:MEAS?') this.reply('OL');
+          else if (cmd === ':READ?') this.reply('ACV OL');
+          // ':DMM:CONFigure?' stays silent in the AC/DC states
+        }
+      }
+      installUSB(new MockAcOpenUSB());
+      const m = new Multimeter();
+      tuneV11(m);
+      m._probeDullPauseMs = 200;   // a throttle would show within the window
+      m._probeDullPauseMaxMs = 400;
+      const rs = [];
+      m.on('reading', r => rs.push(r));
+      await m.connect();
+      await sleep(2500);
+      const last = rs[rs.length - 1];
+      check('open leads in AC: ACV, OL, and the label confirmed by the meter',
+        rs.length > 4 && last.mode === 'ACV' && last.ol === true && last.labeled === true &&
+        last.modeAt > 0,
+        `${rs.length} readings, last ${last.mode}/OL=${last.ol}/labeled=${last.labeled}/modeAt=${last.modeAt}`);
+      check('…the labeled lane stays on — an overload that names the function is no reason to throttle it',
+        m._labeledOk === true && m._readProbeDisabled === false && m._probeDullStreak === 0,
+        `labeledOk=${m._labeledOk} paused=${m._readProbeDisabled} dull=${m._probeDullStreak}`);
+      check('…and the label is still confirmed after seconds of OL (not dimmed as unconfirmed)',
+        Date.now() - last.modeAt < 1500, `${Date.now() - last.modeAt}ms old`);
+      check('…nothing throttled in the log',
+        !m.getDebugLog().some(l => /names no function|silent 3/.test(l)),
+        m.getDebugLog().filter(l => /mode probe/.test(l)).join(' | '));
+      await m.disconnect();
+    }
+
+    // L) firmware whose ':DMM:MEAS?' is dead and whose ':READ?' answers BARE
+    //    numbers (a shape the driver's own header lists): once that dialect is
+    //    locked, CONFigure must still be asked — it never was, so the label
+    //    stayed on whatever the opening sync had found, for the whole session
+    {
+      class MockSlowBareUSB extends MockUSBMeter {
+        constructor() { super(); this.fn = 'res'; }
+        _enqueue(cmd) {
+          if (cmd === '*IDN?') this.reply('OWON,HDS242,26190843,V11.0.0');
+          else if (cmd === ':SCPI:DISP?') this.reply('scpiON');
+          else if (cmd === ':DMM:MEAS?') { /* dead on this firmware */ }
+          else if (cmd === ':READ?') this.reply(this.fn === 'res' ? '4700' : '2.2500E-07');
+          else if (cmd === ':DMM:CONFigure?') {
+            this.confCount = (this.confCount || 0) + 1;
+            this.reply(this.fn === 'res' ? 'RESistance' : 'CAPacitance');
+          }
+        }
+      }
+      const dev = new MockSlowBareUSB();
+      installUSB(dev);
+      const m = new Multimeter();
+      tuneV11(m);
+      const rs = [];
+      m.on('reading', r => rs.push(r));
+      await m.connect();
+      await sleep(1900);          // the dead fast dialect costs its 1 s timeout once
+      check('locked :READ? dialect answering bare numbers: the function still comes from CONFigure',
+        m._scpiReadCmd === ':READ?' && rs.length > 1 && rs[rs.length - 1].mode === 'OHM',
+        `cmd=${m._scpiReadCmd} ${rs.slice(-4).map(r => r.mode).join(',')}`);
+      dev.fn = 'cap';
+      await sleep(1200);
+      check('…and follows the meter (CONFigure used to be never asked again — stuck all session)',
+        rs[rs.length - 1].mode === 'CAP' && /nF/.test(rs[rs.length - 1].display),
+        rs.slice(-4).map(r => `${r.mode} ${r.display}`).join(' | '));
+      m._confProvenMs = 5000;     // no cadence sync inside the next check
+      await sleep(400);
+      const c1 = dev.confCount;
+      m.requestModeSync();
+      await sleep(200);
+      check('…the display\'s on-demand confirmation works on that dialect too',
+        dev.confCount >= c1 + 1, `conf ${c1} → ${dev.confCount}`);
+      await m.disconnect();
+    }
+
+    // M) the label follows the value quickly after a key press: a bare reading
+    //    that jumped ≥1000× asks CONFigure at once instead of waiting out the
+    //    cadence (1 s in production — plus a timeout in the silent state) —
+    //    and when CONFigure is silent, the labeled ':READ?' goes out in the
+    //    same tick, not at the next poll
+    {
+      const J = Multimeter._valueJump.bind(Multimeter);
+      check('jump sniff: key-press-sized jumps only',
+        J(null, 5) === false && J(4700, 0.0003) === true && J(0, 0.0003) === true &&
+        J(0, 0) === false && J(5, Infinity) === true && J(Infinity, 5) === true &&
+        J(Infinity, Infinity) === false && J(0.0012, 0.0003) === false &&
+        J(1, 1000) === true && J(1, 999) === false && J(-3.3, 3.3) === false);
+      class MockJumpUSB extends MockUSBMeter {
+        constructor() { super(); this.fn = 'res'; this.confAt = []; this.readAt = []; }
+        _enqueue(cmd) {
+          if (cmd === '*IDN?') this.reply('OWON,HDS242,26190843,V11.0.0');
+          else if (cmd === ':SCPI:DISP?') this.reply('scpiON');
+          else if (cmd === ':DMM:MEAS?') this.reply({ res: '4700', cont: '0', dcv: '0.0003' }[this.fn]);
+          else if (cmd === ':READ?') {
+            this.readAt.push(Date.now());
+            setTimeout(() => this.reply({ cont: 'BEEP 0.000000Ω', dcv: 'DCV 3.0000E-04V' }[this.fn]), 120);
+          } else if (cmd === ':DMM:CONFigure?') {
+            this.confAt.push(Date.now());
+            const echo = { res: 'RESistance', cont: 'CONTinuity' }[this.fn];
+            if (echo) setTimeout(() => this.reply(echo), 30);
+          }
+        }
+      }
+      const dev = new MockJumpUSB();
+      installUSB(dev);
+      const m = new Multimeter();
+      m._handshakeFirstMs = 200;      // production cadence and timeouts otherwise
+      m._handshakeNextMs = 100;
+      m._confProvenMs = 2000;         // slower than the jump path, to tell them apart
+      m._confQueryTimeoutMs = 300;
+      m.setPollInterval(600);         // long enough that "at the next tick" would show
+      const rs = [];
+      m.on('reading', r => rs.push({ ...r, at: Date.now() }));
+      await m.connect();
+      await sleep(1500);              // RESISTANCE on the fast lane
+      check('fast lane in RESISTANCE', rs[rs.length - 1].mode === 'OHM', rs.slice(-3).map(r => r.mode).join(','));
+      const press = async (label) => {
+        dev.fn = 'dcv';
+        const t0 = Date.now();
+        const n0 = rs.length;
+        await sleep(1600);
+        const seen = rs.slice(n0);
+        const hit = seen.find(r => r.mode === 'DCV');
+        check(`${label} → DCV follows the value quickly`,
+          !!hit && hit.at - t0 < 1400, hit ? `${hit.at - t0}ms` : seen.map(r => r.mode).join(','));
+        check('…value and label change together: no DC reading leaves the driver tagged with the old function',
+          !seen.some(r => r.mode !== 'DCV' && Math.abs(r.value - 0.0003) < 1e-12),
+          seen.map(r => `${r.mode}=${r.value}`).join(','));
+        const conf = dev.confAt.find(t => t >= t0);
+        check('…CONFigure asked right after the key press (not at the cadence)',
+          !!conf && conf - t0 < 700, conf ? `${conf - t0}ms` : 'never');
+        const read = dev.readAt.find(t => t >= t0);
+        check('…and the labeled :READ? follows the silent CONFigure in the same tick',
+          !!conf && !!read && read - conf < 450, conf && read ? `${read - conf}ms` : `conf=${conf} read=${read}`);
+      };
+      await press('DC key from RESISTANCE');
+      dev.fn = 'cont';                // CONFigure names CONT again → back on the fast lane
+      await sleep(1800);
+      check('CONT named again after the labeled lane', rs[rs.length - 1].mode === 'CONT',
+        rs.slice(-4).map(r => r.mode).join(','));
+      await press('DC key from CONT');
+      await m.disconnect();
+    }
+
+    // N) the previous session's last ':READ?' answer is still on the wire
+    //    when BoardScope reconnects (that query blocks until the meter's next
+    //    conversion — disconnect before it comes and it lands in the new
+    //    session). It names the function the meter had THEN: it must neither
+    //    be shown nor pass for a confirmation of anything.
+    {
+      const dev = new MockV11USB({ fn: 'acv', readDelay: 120 });
+      installUSB(dev);
+      const m = new Multimeter();
+      tuneV11(m);
+      const rs = [];
+      m.on('reading', r => rs.push(r));
+      await m.connect();
+      await sleep(1500);
+      check('connected on AC first', rs.length > 0 && rs[rs.length - 1].mode === 'ACV',
+        rs.map(r => `${r.mode} ${r.display}`).join(','));
+      await m.disconnect();
+      dev.fn = 'dcv';                 // the meter's key changed while BoardScope was closed
+      dev.reply('ACV 1.2000E-03V');   // the old session's late ':READ?' answer, still on the wire
+      rs.length = 0;
+      await m.connect();
+      await sleep(2400);
+      check('stale :READ? answer of the previous session is discarded',
+        !rs.some(r => Math.abs(r.value - 0.0012) < 1e-12), rs.map(r => `${r.mode} ${r.display}`).join(','));
+      check('…it did not pass for a confirmation: the first reading is the meter\'s current function',
+        rs[0] && rs[0].mode === 'DCV' && rs[0].modeAt > 0 && !rs.some(r => r.mode !== 'DCV'),
+        rs.map(r => `${r.mode}@${r.modeAt}`).join(' '));
+      check('…and the LOG says so', m.getDebugLog().some(l => /stale reply discarded/.test(l)),
+        m.getDebugLog().filter(l => /stale/.test(l)).join(' | '));
+      await m.disconnect();
+    }
   }
 
   console.log(`\n${pass} passed, ${fail} failed`);

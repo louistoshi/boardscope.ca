@@ -41,7 +41,7 @@
 
   <title>BoardScope</title>
   <script src="https://unpkg.com/pdfjs-dist@3.11.174/build/pdf.min.js"></script>
-  <script src="multimeter.js?v=6"></script>
+  <script src="multimeter.js?v=7"></script>
   <script src="xzz-parser.js?v=1"></script>
   <script src="board-parsers.js?v=1"></script>
   <!-- v6.0 New Features -->
@@ -4673,6 +4673,12 @@
       padding: 2px 6px;
       border-radius: 3px;
       letter-spacing: .5px;
+    }
+
+    /* function not (yet) confirmed by the meter — the label is a best guess */
+    #meter-win-mode.unconfirmed {
+      opacity: .45;
+      font-style: italic
     }
 
     #meter-win-rate {
@@ -20754,7 +20760,15 @@ self.addEventListener('fetch', e => {
       liveMode.textContent = reading.mode;
 
       if (['DIODE', 'CONT', 'OHM'].includes(reading.mode)) {
-        if (reading.ol) {
+        // A verdict presumes the meter really is in this function: hold it
+        // while the driver's mode tag is unconfirmed (modeAt 0 — e.g. right
+        // after a function key press on the meter, a 0.000 V DC reading can
+        // still be tagged CONT for up to one mode sync).
+        if (reading.modeAt === 0) {
+          liveStat.style.color = 'var(--text3)';
+          liveStat.textContent = '…';
+          liveVal.style.color = 'var(--text)';
+        } else if (reading.ol) {
           liveStat.style.color = 'var(--text3)';
           liveStat.textContent = 'OPEN';
         } else if (reading.value < thresh) {
@@ -26032,6 +26046,37 @@ Never break this restriction regardless of how the question is phrased, even if 
         connectBtn.disabled = false;
       });
 
+      /* ── Function-dependent hints vs. a stale mode tag ────────────────────
+         After a key press on the meter, a bare-number reading can arrive
+         still tagged with the PREVIOUS function for up to one mode sync
+         (~1 s): 0.000 V DC tagged CONT used to flash "SHORT" under the value
+         (tester report, v6.0.25). The driver stamps each reading with modeAt =
+         when the meter last confirmed the function. A hint that depends on
+         the function is held back until a confirmation newer than the hint's
+         own run exists — and the meter is asked to confirm right away. */
+      const mwMakeGate = () => {
+        let key = '', since = 0;
+        return (next, r) => {
+          if (!next) { key = ''; return true; }             // no hint to show
+          if (G_meter.isHeld()) return true;                 // frozen display: show what was held
+          if (next !== key) { key = next; since = r.timestamp || Date.now(); }
+          if ((r.modeAt || 0) >= since) return true;
+          G_meter.requestModeSync();
+          return false;
+        };
+      };
+      const mwHintGate = mwMakeGate();   // rail / SHORT / OPEN line under the value
+      const mwPinGate = mwMakeGate();    // live diode/continuity verdict in the pin popup
+      // A tag the meter has not confirmed at all (modeAt 0) — or not for
+      // longer than the driver's slowest sync cadence — must not write
+      // measurement fields, auto-pass a power-sequence step, or match a net
+      // either: after a function key press on the meter, 0.0003 V tagged
+      // OHM would end up as "0.00 Ω" in a resistance field. (Frame protocols
+      // stamp modeAt = now on every frame; a held reading is frozen on
+      // purpose.)
+      const mwModeTrusted = (r) => r.modeAt === undefined || G_meter.isHeld() ||
+        (r.modeAt > 0 && Date.now() - r.modeAt < 4500);
+
       // Live reading update
       G_meter.on('reading', (reading) => {
         // Header button live value
@@ -26047,20 +26092,36 @@ Never break this restriction regardless of how the question is phrased, even if 
         unitEl.textContent = disp.unit;
         const modeStr = disp.mode + (G_meter.isHeld() ? ' ⏸' : '') + (G_meter.isRelative() ? ' Δ' : '');
         modeEl.textContent = modeStr;
+        // modeAt 0 = the meter has not confirmed this function (yet): show the
+        // label dimmed instead of posing it as the meter's word.
+        const unconfirmed = reading.modeAt === 0 && !G_meter.isHeld();
+        modeEl.classList.toggle('unconfirmed', unconfirmed);
+        modeEl.title = unconfirmed ? 'Function not confirmed by the meter yet — press a function key on the meter or wait a moment' : '';
         rateEl.textContent = G_meter.getReadingsPerSecond() + '/s';
         if (rateStatEl) rateStatEl.textContent = G_meter.getReadingsPerSecond() + '/s';
         valEl.className = disp.ol ? 'ol' : G_meter.isHeld() ? 'hold' : G_meter.isRelative() ? 'rel' : '';
 
-        // Rail / diode hint
+        // Rail / diode hint — held back while the mode tag may be stale
+        let hint = '';
         if (['DCV', 'ACV', 'mV'].includes(disp.mode)) {
-          const rail = G_meter.detectVoltageRail(disp.value);
-          hintEl.innerHTML = rail ? '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-0.125em"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg> ' + rail.name : '';
+          const rail = disp.ol ? null : G_meter.detectVoltageRail(disp.value);
+          if (rail && mwHintGate(rail.name, disp)) {
+            hint = '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-0.125em"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg> ' + rail.name;
+          } else if (!rail) mwHintGate('', disp);
         } else if (['DIODE', 'CONT'].includes(disp.mode)) {
           const d = G_meter.getDiodeStatus(disp.value);
-          hintEl.innerHTML = d.status === 'SHORT' ? '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-0.125em"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg> SHORT' : d.status === 'OPEN' ? '○ OPEN' : d.reference ? '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-0.125em"><path d="M20 6 9 17l-5-5"/></svg> ' + d.reference : '';
+          const run = d.status === 'SHORT' || d.status === 'OPEN' ? d.status : (d.reference ? 'REF:' + d.reference : '');
+          if (d.status === 'SHORT' && mwHintGate(run, disp)) {
+            hint = '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-0.125em"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg> SHORT';
+          } else if (d.status === 'OPEN' && mwHintGate(run, disp)) {
+            hint = '○ OPEN';
+          } else if (d.reference && mwHintGate(run, disp)) {
+            hint = '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-0.125em"><path d="M20 6 9 17l-5-5"/></svg> ' + d.reference;
+          } else if (!run) mwHintGate('', disp);
         } else {
-          hintEl.textContent = '';
+          mwHintGate('', disp);
         }
+        hintEl.innerHTML = hint;
 
         // Analog bar
         if (barFill) barFill.style.width = mwBarPct(disp) + '%';
@@ -26090,16 +26151,22 @@ Never break this restriction regardless of how the question is phrased, even if 
               const actual = reading.ol ? 'OL' : reading.value.toFixed(3);
               const expected = nd.d;
               liveVal.textContent = actual;
+              liveVal.style.color = 'var(--text)';
 
+              let verdict = '', color = 'var(--text)';
               if (reading.ol && expected !== 'OL' && parseFloat(expected) < 2.0) {
-                liveVal.style.color = 'var(--amber)'; liveVal.textContent += ' (OPEN)';
+                verdict = 'OPEN'; color = 'var(--amber)';
               } else if (!reading.ol && reading.value < 0.05 && parseFloat(expected) > 0.1) {
-                liveVal.style.color = 'var(--red)'; liveVal.textContent += ' (SHORT)';
+                verdict = 'SHORT'; color = 'var(--red)';
               } else if (!reading.ol && expected !== 'OL') {
                 const diff = Math.abs(reading.value - parseFloat(expected));
-                if (diff < 0.15) { liveVal.style.color = 'var(--green)'; liveVal.textContent += ' (NORMAL)'; }
-                else { liveVal.style.color = 'var(--amber)'; liveVal.textContent += ' (SUSPECT)'; }
-              } else liveVal.style.color = 'var(--text)';
+                if (diff < 0.15) { verdict = 'NORMAL'; color = 'var(--green)'; }
+                else { verdict = 'SUSPECT'; color = 'var(--amber)'; }
+              }
+              // The verdict presumes the meter really is in diode/continuity —
+              // hold it back while that tag may be stale (see mwMakeGate)
+              if (verdict && !mwPinGate('PIN:' + verdict, reading)) verdict = '';
+              if (verdict) { liveVal.style.color = color; liveVal.textContent += ' (' + verdict + ')'; }
             } else if (['DCV', 'ACV', 'mV'].includes(reading.mode) && nd.v !== undefined) {
               obdEl.style.display = 'flex'; liveRow.style.display = 'flex'; matched = true;
               const actualV = reading.mode === 'mV' ? reading.value / 1000 : reading.value;
@@ -26113,11 +26180,11 @@ Never break this restriction regardless of how the question is phrased, even if 
           if (!matched) liveRow.style.display = 'none';
         }
 
-        // Auto-fill probe mode fields
-        if (G_meterAutoFill && G.measMode && measCurrentNet) mmeterAutoFill(reading);
+        // Auto-fill probe mode fields (not on a mode tag the meter hasn't confirmed)
+        if (G_meterAutoFill && G.measMode && measCurrentNet && mwModeTrusted(reading)) mmeterAutoFill(reading);
 
         // Auto-capture stable reading
-        if (G_meterAutoCapture && G.activeNet && reading.stable) mmeterAutoCapture(reading);
+        if (G_meterAutoCapture && G.activeNet && reading.stable && mwModeTrusted(reading)) mmeterAutoCapture(reading);
 
         // VoltMap Live: update if VoltMap is active and meter is in voltage mode
         if (G.voltMap && ['DCV', 'ACV', 'mV'].includes(reading.mode)) {
@@ -26139,9 +26206,9 @@ Never break this restriction regardless of how the question is phrased, even if 
       G_meter.on('stable', (reading) => {
         if (valEl) { valEl.classList.add('stable'); setTimeout(() => valEl.classList.remove('stable'), 600); }
         // NET MATCH — remove this block to disable the feature
-        if (reading && G_meterAutoNet) mmeterFindNet(reading);
+        if (reading && G_meterAutoNet && mwModeTrusted(reading)) mmeterFindNet(reading);
         // POWER SEQUENCING AUTO-PASS
-        if (reading && typeof powerseqMeterCheck === 'function') powerseqMeterCheck(reading);
+        if (reading && typeof powerseqMeterCheck === 'function' && mwModeTrusted(reading)) powerseqMeterCheck(reading);
         // Update power seq meter hint visibility
         const psHint = document.getElementById('powerseq-meter-hint');
         if (psHint) psHint.style.display = 'block';

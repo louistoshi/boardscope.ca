@@ -1,4 +1,4 @@
-const CACHE_NAME = 'boardscope-v6.0.25';
+const CACHE_NAME = 'boardscope-v6.0.26';
 const ASSETS_TO_CACHE = [
   '/',
   '/boardview.html',
